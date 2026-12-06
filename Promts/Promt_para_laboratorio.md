@@ -1,0 +1,1 @@
+Ajusta `Lab07Pruebas.cs` para que compre un ítem del catálogo pagable con GEMAS (donde sí hay saldo) y ejecútalo en Play Mode para confirmar que pasen los 4 pasos completos: `HoraDelServidor`, compra exitosa, idempotencia (`Repetida = true`) y las 3 pruebas antitrampa.
