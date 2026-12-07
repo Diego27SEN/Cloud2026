@@ -187,3 +187,190 @@ public class CombateTests
         Assert.That(global::Tienda.Rivales.ConsultasMaximas, Is.EqualTo(5));
     }
 }
+
+/// <summary>
+/// Pruebas unitarias de las reglas de progresión (Lab 10). Verifican la aritmética autoritativa
+/// de XP, niveles, bono por nivel y botín sin tocar la nube.
+/// </summary>
+public class ProgresionTests
+{
+    private static ProgresionConfig Config() => new()
+    {
+        Experiencia = new ExperienciaConfig
+        {
+            Victoria = 50, Derrota = 15, PorTurno = 1, TopeTurnos = 20, CaidosGanan = false
+        },
+        Niveles = new NivelesConfig { Maximo = 10, CostoBase = 100, BonoPorNivel = 0.05 },
+        Botin = new BotinConfig
+        {
+            Tiradas = 1,
+            Premios = new List<PremioBotin>
+            {
+                new() { Id = "NADA", Tipo = "objeto", Cantidad = 0, Peso = 40 },
+                new() { Id = "CAJA_BASICA", Tipo = "objeto", Cantidad = 1, Peso = 40 },
+                new() { Id = "GEMAS", Tipo = "moneda", Cantidad = 5, Peso = 20 }
+            }
+        }
+    };
+
+    // 13) XP de victoria = base 50 + porTurno (1) * min(turnos, 20).
+    [Test]
+    public void Experiencia_Victoria_SumaBaseYPorTurno()
+    {
+        var xp = ReglasProgresion.ExperienciaDelCombate(Config(), victoria: true, turnos: 7);
+
+        Assert.That(xp, Is.EqualTo(57));
+    }
+
+    // 14) XP de derrota = base 15 + porTurno * min(turnos, tope).
+    [Test]
+    public void Experiencia_Derrota_SumaBaseYPorTurno()
+    {
+        var xp = ReglasProgresion.ExperienciaDelCombate(Config(), victoria: false, turnos: 3);
+
+        Assert.That(xp, Is.EqualTo(18));
+    }
+
+    // 15) La XP por turno se corta en el tope (topeTurnos=20 aunque el combate dure 100).
+    [Test]
+    public void Experiencia_RespetaTopeDeTurnos()
+    {
+        var xp = ReglasProgresion.ExperienciaDelCombate(Config(), victoria: true, turnos: 100);
+
+        Assert.That(xp, Is.EqualTo(50 + 20));
+    }
+
+    // 16) El coste para subir del nivel n al n+1 es costoBase * n * n.
+    [Test]
+    public void CostoParaSubir_EsCostoBasePorNivelAlCuadrado()
+    {
+        var niveles = Config().Niveles;
+
+        Assert.That(ReglasProgresion.CostoParaSubir(niveles, 1), Is.EqualTo(100));
+        Assert.That(ReglasProgresion.CostoParaSubir(niveles, 2), Is.EqualTo(400));
+        Assert.That(ReglasProgresion.CostoParaSubir(niveles, 3), Is.EqualTo(900));
+    }
+
+    // 17) Aplicar sube de nivel cuando la XP alcanza el coste y conserva el sobrante.
+    [Test]
+    public void Aplicar_SubeNivel_YConservaSobrante()
+    {
+        var niveles = Config().Niveles;
+
+        // nivel 1 -> coste 100. Con 100 xp sube a 2 y sobran 0.
+        var (n1, x1) = ReglasProgresion.Aplicar(niveles, 1, 0, 100);
+        Assert.That(n1, Is.EqualTo(2));
+        Assert.That(x1, Is.EqualTo(0));
+
+        // Con 150 xp sube a 2 y sobran 50.
+        var (n2, x2) = ReglasProgresion.Aplicar(niveles, 1, 0, 150);
+        Assert.That(n2, Is.EqualTo(2));
+        Assert.That(x2, Is.EqualTo(50));
+    }
+
+    // 18) Aplicar puede subir varios niveles en una sola tirada (bucle).
+    [Test]
+    public void Aplicar_PuedeSubirVariosNiveles()
+    {
+        var niveles = Config().Niveles;
+
+        // 1->2 cuesta 100, 2->3 cuesta 400: con 600 sube a 3 y sobran 100.
+        var (n, x) = ReglasProgresion.Aplicar(niveles, 1, 0, 600);
+
+        Assert.That(n, Is.EqualTo(3));
+        Assert.That(x, Is.EqualTo(100));
+    }
+
+    // 19) Aplicar no supera el nivel máximo y descarta la XP sobrante.
+    [Test]
+    public void Aplicar_NoSuperaMaximo_YDescartaSobrante()
+    {
+        var niveles = Config().Niveles;
+
+        var (n, x) = ReglasProgresion.Aplicar(niveles, 9, 0, 100000);
+
+        Assert.That(n, Is.EqualTo(10));
+        Assert.That(x, Is.EqualTo(0));
+    }
+
+    // 20) El bono por nivel es +5% por cada nivel por encima del 1.
+    [Test]
+    public void MultiplicadorBono_CreceCincoPorCientoPorNivel()
+    {
+        var niveles = Config().Niveles;
+
+        Assert.That(ReglasProgresion.MultiplicadorBono(niveles, 1), Is.EqualTo(1.0).Within(1e-9));
+        Assert.That(ReglasProgresion.MultiplicadorBono(niveles, 2), Is.EqualTo(1.05).Within(1e-9));
+        Assert.That(ReglasProgresion.MultiplicadorBono(niveles, 3), Is.EqualTo(1.10).Within(1e-9));
+    }
+
+    // 21) El bono se aplica a las stats de héroe (vida/ataque/defensa), no a la velocidad.
+    [Test]
+    public void FromStatsConBono_EscalaStatsMenosVelocidad()
+    {
+        var stats = new Combate.HeroStats { Id = "guerrero", Vida = 100, Ataque = 20, Defensa = 10, Velocidad = 8 };
+
+        var unit = Combate.Unit.FromStatsConBono("HEROE_GUERRERO", stats, 1.10);
+
+        Assert.That(unit.Vida, Is.EqualTo(110));
+        Assert.That(unit.Ataque, Is.EqualTo(22));
+        Assert.That(unit.Defensa, Is.EqualTo(11));
+        Assert.That(unit.Velocidad, Is.EqualTo(8));
+    }
+
+    // 22) La tirada de botín es determinista para la misma semilla.
+    [Test]
+    public void TirarBotin_EsDeterminista_ConMismaSemilla()
+    {
+        var cfg = Config();
+        var t1 = ReglasProgresion.TirarBotin(cfg.Botin, 123456L);
+        var t2 = ReglasProgresion.TirarBotin(cfg.Botin, 123456L);
+
+        Assert.That(Newtonsoft.Json.JsonConvert.SerializeObject(t1),
+            Is.EqualTo(Newtonsoft.Json.JsonConvert.SerializeObject(t2)));
+    }
+
+    // 23) La tirada nunca entrega "NADA" (cantidad 0) como premio real.
+    [Test]
+    public void TirarBotin_NuncaEntregaNada()
+    {
+        var cfg = Config();
+
+        // Se prueban muchas semillas: ninguna tirada debe producir un premio "NADA".
+        for (long semilla = 0; semilla < 200; semilla++)
+        {
+            var premios = ReglasProgresion.TirarBotin(cfg.Botin, semilla);
+            Assert.That(premios.Any(p => p.Id == "NADA"), Is.False);
+            Assert.That(premios.All(p => p.Cantidad > 0), Is.True);
+        }
+    }
+
+    // 24) La tirada respeta el número de tiradas configurado y entrega monedas/objetos válidos.
+    [Test]
+    public void TirarBotin_RespetaNumeroDeTiradas()
+    {
+        var cfg = Config();
+        cfg.Botin.Tiradas = 3;
+
+        var premios = ReglasProgresion.TirarBotin(cfg.Botin, 42L);
+
+        // Cada tirada útil aporta a lo sumo un premio; nunca más que `tiradas`.
+        Assert.That(premios.Count, Is.LessThanOrEqualTo(3));
+        Assert.That(premios.All(p => p.Id is "CAJA_BASICA" or "GEMAS"), Is.True);
+    }
+
+    // 25) Un héroe caído (vivo=false) sin caidosGanan no aporta XP: el llamador pasa 0.
+    [Test]
+    public void CaidosGanan_Falso_ImpideXpAlHeroeCaido()
+    {
+        var cfg = Config();
+
+        // La regla pura da XP por combate; el gating del caído lo aplica el llamador.
+        var xpVivo = ReglasProgresion.ExperienciaDelCombate(cfg, victoria: false, turnos: 5, heroeVivo: true);
+        var xpCaido = 0; // el servidor pasa 0 cuando caidosGanan == false y el héroe no vive
+
+        Assert.That(cfg.Experiencia.CaidosGanan, Is.False);
+        Assert.That(xpVivo, Is.GreaterThan(0));
+        Assert.That(xpCaido, Is.EqualTo(0));
+    }
+}

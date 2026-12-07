@@ -19,11 +19,13 @@ namespace Tienda;
 /// guardan en Cloud Save clase Protected. Nada de lo que envíe el cliente (daño, victoria,
 /// semilla) influye en el resultado.
 /// </summary>
-public sealed class Combate
+public sealed partial class Combate
 {
     private const string SaldosKey = "saldos";
     private const string InventarioKey = "inventario";
     private const string ProgresoKey = "progreso";
+    private const string PerfilKey = "perfil";
+    private const string OperacionesKey = "operaciones";
     private const string UltimoCombateKey = "ultimo_combate";
 
     private const int MaxTurnos = 100;
@@ -77,10 +79,52 @@ public sealed class Combate
         if (string.IsNullOrEmpty(playerId))
             return Result(false, "sesion_requerida");
 
-        // Config: token del jugador.
+        // Config: token del jugador (incluye las reglas de progresión).
         var (tablaHeroes, rivales, pvp) = await LeerConfigAsync(api, context);
+        var progresion = await LeerProgresionConfigAsync(api, context);
 
-        // Validación de héroes contra la tabla de config.
+        // Estado actual desde Protected (token de servicio). Se leen las 6 llaves de golpe.
+        var protectedItems = await LeerProtectedAsync(api, context, playerId,
+            new List<string> { SaldosKey, InventarioKey, ProgresoKey, PerfilKey, OperacionesKey, UltimoCombateKey });
+        var protMap = protectedItems.ToDictionary(x => x.Key, StringComparer.Ordinal);
+
+        var inventario = NormalizeInventory(ToObject(protMap, InventarioKey));
+        var saldos = NormalizeBalances(ToObject(protMap, SaldosKey));
+        var progreso = ToJObject(ToObject(protMap, ProgresoKey)) ?? new JObject { ["version"] = 1, ["combates_ganados"] = 0 };
+        var perfil = ToJObject(ToObject(protMap, PerfilKey)) ?? new JObject { ["version"] = 1, ["nivel"] = 1, ["experiencia"] = 0 };
+        var operaciones = ToJArray(ToObject(protMap, OperacionesKey));
+        var ultimo = ToJObject(ToObject(protMap, UltimoCombateKey));
+
+        // Idempotencia autoritativa: si la operación ya está en `operaciones` NO se vuelve a
+        // premiar, dar XP ni escribir. Si fue la última pelea, se reconstruye desde `ultimo_combate`.
+        var yaRegistrada = operaciones.OfType<JObject>()
+            .Any(o => string.Equals((string?)o["id"], idOperacion, StringComparison.Ordinal));
+        if (yaRegistrada)
+        {
+            var esLaUltima = ultimo != null &&
+                string.Equals((string?)ultimo["idOperacion"], idOperacion, StringComparison.Ordinal);
+            return new
+            {
+                success = true,
+                code = "operacion_repetida",
+                repetida = true,
+                idOperacion,
+                mismoBattleLog = true,
+                victoria = esLaUltima ? ((bool?)ultimo!["victoria"] ?? false) : false,
+                battleLog = esLaUltima ? (ultimo!["battleLog"] ?? new JArray()) : new JArray(),
+                recompensa = esLaUltima ? (ultimo!["recompensa"] ?? new JObject()) : new JObject(),
+                progreso = esLaUltima ? (ultimo!["progreso"] ?? new JObject()) : new JObject()
+            };
+        }
+
+        // El jugador debe POSEER cada héroe enviado (se valida contra el inventario autoritativo).
+        if (!TieneHeroes(inventario, heroes))
+            return Result(false, "heroe_no_poseido");
+
+        // Niveles actuales de los héroes (desde `progreso.heroes`) para aplicar el bono.
+        var heroesProgreso = (progreso["heroes"] as JObject) ?? new JObject();
+
+        // Validación de héroes contra la tabla de config + bono por nivel.
         var rosterPropio = new List<Unit>();
         foreach (var itemId in heroes)
         {
@@ -89,8 +133,14 @@ public sealed class Combate
                 string.Equals(h.Id, statsId, StringComparison.OrdinalIgnoreCase));
             if (stats == null)
                 return Result(false, "heroe_desconocido");
-            rosterPropio.Add(Unit.FromStats(itemId, stats));
+
+            var nivelHeroe = (int?)((heroesProgreso[itemId] as JObject)?["nivel"] ?? 1) ?? 1;
+            var multHeroe = ReglasProgresion.MultiplicadorBono(progresion.Niveles, nivelHeroe);
+            rosterPropio.Add(Unit.FromStatsConBono(itemId, stats, multHeroe));
         }
+
+        // Bono del rival: en PvP se usa el nivel del rival (de su defensa pública); un NPC va sin bono.
+        var nivelRival = 1;
 
         // ¿Es un NPC de config o un jugador real (PvP)?
         var rivalStats = rivales.FirstOrDefault(r => string.Equals(r.Id, rivalId, StringComparison.Ordinal));
@@ -107,10 +157,11 @@ public sealed class Combate
             if (string.Equals(rivalId, playerId, StringComparison.Ordinal))
                 return Result(false, "rival_propio");
 
-            var (rivalUnit, motivo) = await LeerDefensaPvpAsync(api, context, tablaHeroes, rivalId);
+            var (rivalUnit, motivo, nivelRivalPvp) = await LeerDefensaPvpAsync(api, context, tablaHeroes, rivalId);
             if (rivalUnit == null)
                 return Result(false, motivo);
             rival = rivalUnit;
+            nivelRival = nivelRivalPvp;
             recompensaMoneda = pvp.RecompensaMoneda;
             recompensaCantidad = pvp.RecompensaCantidad;
             trofeos = pvp.Trofeos;
@@ -121,42 +172,16 @@ public sealed class Combate
             recompensaMoneda = rivalStats.RecompensaMoneda;
             recompensaCantidad = rivalStats.RecompensaCantidad;
         }
-
-        // Estado actual desde Protected (token de servicio).
-        var protectedItems = await LeerProtectedAsync(api, context, playerId,
-            new List<string> { SaldosKey, InventarioKey, ProgresoKey, UltimoCombateKey });
-        var protMap = protectedItems.ToDictionary(x => x.Key, StringComparer.Ordinal);
-
-        var inventario = NormalizeInventory(ToObject(protMap, InventarioKey));
-        var saldos = NormalizeBalances(ToObject(protMap, SaldosKey));
-        var progreso = ToJObject(ToObject(protMap, ProgresoKey)) ?? new JObject { ["version"] = 1, ["combates_ganados"] = 0 };
-        var ultimo = ToJObject(ToObject(protMap, UltimoCombateKey));
-
-        // Idempotencia: si ya existe esta operación, devolver el resultado guardado sin recomputar.
-        if (ultimo != null && string.Equals((string?)ultimo["idOperacion"], idOperacion, StringComparison.Ordinal))
-        {
-            return new
-            {
-                success = true,
-                code = "operacion_repetida",
-                repetida = true,
-                idOperacion,
-                mismoBattleLog = true,
-                victoria = (bool?)ultimo["victoria"] ?? false,
-                battleLog = ultimo["battleLog"] ?? new JArray(),
-                recompensa = ultimo["recompensa"] ?? new JObject()
-            };
-        }
-
-        // El jugador debe POSEEER cada héroe enviado (se valida contra el inventario autoritativo).
-        if (!TieneHeroes(inventario, heroes))
-            return Result(false, "heroe_no_poseido");
+        var multRival = ReglasProgresion.MultiplicadorBono(progresion.Niveles, nivelRival);
+        if (multRival != 1.0)
+            rival = EscalarBono(rival, multRival);
 
         // Semilla autoritativa: la genera el servidor, NO viene del cliente.
         var semilla = NuevaSemilla(playerId, idOperacion);
-        var (victoria, battleLog) = Simular(rosterPropio, rival, semilla);
+        var (victoria, battleLog, vidaFinalPropio) = SimularDetallado(rosterPropio, rival, semilla);
+        var turnos = battleLog.Count;
 
-        // Recompensa y progreso SÓLO si gana (y sólo aquí, en el servidor).
+        // Recompensa (oro/plata/trofeos) SÓLO si gana. Se entrega en el saldo autoritativo.
         var recompensaObj = new JObject
         {
             ["moneda"] = victoria ? recompensaMoneda : string.Empty,
@@ -173,6 +198,100 @@ public sealed class Combate
                 progreso["trofeos"] = (int?)(progreso["trofeos"]) + trofeos ?? trofeos;
         }
 
+        // ---- Progresión de héroes: XP por héroe (caidosGanan controla a los caídos) ----
+        var heroesActualizados = new JObject();
+        var resumenHeroes = new JArray();
+        for (var i = 0; i < heroes.Length; i++)
+        {
+            var itemId = heroes[i];
+            var vivo = vidaFinalPropio.Length > i && vidaFinalPropio[i] > 0;
+            var actual = heroesProgreso[itemId] as JObject;
+            var nivelActual = (int?)(actual?["nivel"] ?? 1) ?? 1;
+            var xpActual = (int?)(actual?["experiencia"] ?? 0) ?? 0;
+
+            // Un héroe caído con caidosGanan=false no recibe XP (ni base ni por turno).
+            var ganoXp = vivo || progresion.Experiencia.CaidosGanan;
+            var xpGanada = ganoXp
+                ? ReglasProgresion.ExperienciaDelCombate(progresion, victoria, turnos, vivo)
+                : 0;
+
+            var (nuevoNivel, nuevaXp) = ReglasProgresion.Aplicar(
+                progresion.Niveles, nivelActual, xpActual, xpGanada);
+
+            heroesActualizados[itemId] = new JObject
+            {
+                ["nivel"] = nuevoNivel,
+                ["experiencia"] = nuevaXp
+            };
+            resumenHeroes.Add(new JObject
+            {
+                ["heroe"] = itemId,
+                ["nivelAntes"] = nivelActual,
+                ["nivelDespues"] = nuevoNivel,
+                ["xpGanada"] = xpGanada,
+                ["xp"] = nuevaXp,
+                ["vivo"] = vivo
+            });
+        }
+        progreso["heroes"] = heroesActualizados;
+
+        // ---- Progresión de la cuenta: la cuenta SIEMPRE gana XP ----
+        var nivelCuentaAntes = (int?)(perfil["nivel"] ?? 1) ?? 1;
+        var xpCuentaAntes = (int?)(perfil["experiencia"] ?? 0) ?? 0;
+        var xpCuentaGanada = ReglasProgresion.ExperienciaDelCombate(progresion, victoria, turnos, heroeVivo: true);
+        var (nivelCuentaDespues, xpCuentaDespues) = ReglasProgresion.Aplicar(
+            progresion.Niveles, nivelCuentaAntes, xpCuentaAntes, xpCuentaGanada);
+        perfil["nivel"] = nivelCuentaDespues;
+        perfil["experiencia"] = xpCuentaDespues;
+        perfil["version"] = 1;
+
+        // ---- Botín: sólo si hubo victoria. Entrega a inventario/saldos según tipo ----
+        var botinObj = new JArray();
+        if (victoria)
+        {
+            var premios = ReglasProgresion.TirarBotin(progresion.Botin, semilla);
+            foreach (var premio in premios)
+            {
+                if (string.Equals(premio.Tipo, "moneda", StringComparison.OrdinalIgnoreCase))
+                {
+                    AddBalance(saldos, premio.Id, premio.Cantidad);
+                }
+                else
+                {
+                    var objetos = inventario["objetos"] as JArray;
+                    if (objetos == null)
+                    {
+                        objetos = new JArray();
+                        inventario["objetos"] = objetos;
+                    }
+                    for (var k = 0; k < premio.Cantidad; k++)
+                        objetos.Add(premio.Id);
+                }
+                botinObj.Add(new JObject
+                {
+                    ["id"] = premio.Id,
+                    ["tipo"] = premio.Tipo,
+                    ["cantidad"] = premio.Cantidad
+                });
+            }
+        }
+
+        var progresoServidor = new JObject
+        {
+            ["victoria"] = victoria,
+            ["turnos"] = turnos,
+            ["xpCuentaGanada"] = xpCuentaGanada,
+            ["nivelCuentaAntes"] = nivelCuentaAntes,
+            ["nivelCuentaDespues"] = nivelCuentaDespues,
+            ["experienciaCuenta"] = xpCuentaDespues,
+            ["heroes"] = resumenHeroes,
+            ["botin"] = botinObj
+        };
+
+        // Registrar la operación (últimos 20 ids) para idempotencia.
+        operaciones.Add(new JObject { ["id"] = idOperacion });
+        while (operaciones.Count > 20) operaciones.RemoveAt(0);
+
         var nuevoUltimo = new JObject
         {
             ["idOperacion"] = idOperacion,
@@ -182,15 +301,18 @@ public sealed class Combate
             ["heroes"] = new JArray(heroes),
             ["battleLog"] = battleLog,
             ["recompensa"] = recompensaObj,
+            ["progreso"] = progresoServidor,
             ["utc"] = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture)
         };
 
-        // Guardado atómico con Write Locks (protección contra escrituras concurrentes).
+        // Guardado atómico de las 6 llaves Protected con Write Locks (contra concurrencia).
         var batch = new List<SetItemBody>
         {
             new(SaldosKey, saldos, LockOf(protMap, SaldosKey)!),
             new(InventarioKey, inventario, LockOf(protMap, InventarioKey)!),
             new(ProgresoKey, progreso, LockOf(protMap, ProgresoKey)!),
+            new(PerfilKey, perfil, LockOf(protMap, PerfilKey)!),
+            new(OperacionesKey, operaciones, LockOf(protMap, OperacionesKey)!),
             new(UltimoCombateKey, nuevoUltimo, LockOf(protMap, UltimoCombateKey)!)
         };
         try
@@ -214,7 +336,8 @@ public sealed class Combate
             battleLog,
             recompensa = recompensaObj,
             saldos = saldos.DeepClone(),
-            progreso = progreso.DeepClone()
+            progreso = progresoServidor,
+            perfil = perfil.DeepClone()
         };
     }
 
@@ -293,6 +416,18 @@ public sealed class Combate
     /// </summary>
     public static (bool victoria, JArray battleLog) Simular(IReadOnlyList<Unit> propios, Unit rival, long semilla)
     {
+        var (victoria, log, _) = SimularDetallado(propios, rival, semilla);
+        return (victoria, log);
+    }
+
+    /// <summary>
+    /// Igual que <see cref="Simular"/> pero además devuelve la vida final de cada aliado en el
+    /// mismo orden que <paramref name="propios"/>. Se usa para aplicar <c>caidosGanan</c>: un
+    /// héroe que termina con vida &lt;= 0 no gana XP de ese combate.
+    /// </summary>
+    public static (bool victoria, JArray battleLog, int[] vidaFinalPropio) SimularDetallado(
+        IReadOnlyList<Unit> propios, Unit rival, long semilla)
+    {
         var log = new JArray();
         var random = new Random(unchecked((int)semilla));
 
@@ -355,7 +490,8 @@ public sealed class Combate
             victoria = vidaAliada > enemigo.Vida;
         }
 
-        return (victoria, log);
+        var vidaFinal = aliados.Select(a => a.Vida).ToArray();
+        return (victoria, log, vidaFinal);
     }
 
     // ------------------------------------------------------------------ lectura de config
@@ -393,22 +529,26 @@ public sealed class Combate
     /// config (ignora stats públicas) y validando que cada héroe declarado esté de verdad en su
     /// inventario Protected. Devuelve (unit, motivo) — unit null si no se puede atacar.
     /// </summary>
-    private async Task<(Unit? rival, string motivo)> LeerDefensaPvpAsync(
+    private async Task<(Unit? rival, string motivo, int nivelRival)> LeerDefensaPvpAsync(
         IGameApiClient api, IExecutionContext context, List<HeroStats> tablaHeroes, string rivalId)
     {
-        var defensaResponse = await api.CloudSaveData.GetPublicItemsAsync(
+        var publicos = await api.CloudSaveData.GetPublicItemsAsync(
             context, context.ServiceToken, context.ProjectId, rivalId,
-            new List<string> { "defensa" });
-        var defensaItem = (defensaResponse.Data?.Results ?? new List<Item>())
-            .FirstOrDefault(x => x.Key == "defensa");
-        if (defensaItem == null)
-            return (null, "rival_sin_defensa");
+            new List<string> { "defensa", "nivel" });
+        var publicMap = (publicos.Data?.Results ?? new List<Item>())
+            .ToDictionary(x => x.Key, StringComparer.Ordinal);
+
+        if (!publicMap.TryGetValue("defensa", out var defensaItem))
+            return (null, "rival_sin_defensa", 1);
+
+        // Nivel publicado del rival para aplicar el bono (1 si no lo declaró).
+        var nivelRival = publicMap.TryGetValue("nivel", out var nivelItem) ? LeerEntero(nivelItem.Value) : 1;
 
         var defensa = ToJObject(defensaItem.Value);
         var equipo = (defensa?["Equipo"] as JArray)?.Select(t => (string?)t)
             .Where(x => !string.IsNullOrWhiteSpace(x)).Select(x => x!).ToList() ?? new List<string>();
         if (equipo.Count == 0)
-            return (null, "defensa_vacia");
+            return (null, "defensa_vacia", nivelRival);
 
         // Inventario Protected real del rival (fuente de autoridad).
         var invResponse = await api.CloudSaveData.GetProtectedItemsAsync(
@@ -427,21 +567,21 @@ public sealed class Combate
         {
             var idx = disponibles.FindIndex(h => string.Equals(h, itemId, StringComparison.Ordinal));
             if (idx < 0)
-                return (null, "defensa_heroe_no_poseido");
+                return (null, "defensa_heroe_no_poseido", nivelRival);
             disponibles.RemoveAt(idx);
 
             var statsId = StatsIdFromItem(itemId);
             var stats = tablaHeroes.FirstOrDefault(h =>
                 string.Equals(h.Id, statsId, StringComparison.OrdinalIgnoreCase));
             if (stats == null)
-                return (null, "defensa_heroe_desconocido");
+                return (null, "defensa_heroe_desconocido", nivelRival);
             roster.Add(Unit.FromStats(itemId, stats));
         }
 
         // El rival PvP se modela como un único combatiente con la suma de su equipo defensivo,
         // para conservar la firma de Simular (1 rival vs N aliados).
         var unit = AgregarEquipo(rivalId, roster);
-        return (unit, "ok");
+        return (unit, "ok", nivelRival);
     }
 
     /// <summary>
@@ -535,6 +675,57 @@ public sealed class Combate
         return (JObject)source.DeepClone();
     }
 
+    private static JArray ToJArray(object? value)
+    {
+        if (value == null) return new JArray();
+        try
+        {
+            return value switch
+            {
+                JArray a => (JArray)a.DeepClone(),
+                JToken t when t is JArray ja => (JArray)ja.DeepClone(),
+                string s when !string.IsNullOrWhiteSpace(s) => JArray.Parse(s),
+                string => new JArray(),
+                _ => JArray.FromObject(value)
+            };
+        }
+        catch (JsonException)
+        {
+            return new JArray();
+        }
+    }
+
+    /// <summary>Lee un entero de un valor trayectoria polimórfico (JValue, string, número).</summary>
+    private static int LeerEntero(object? value)
+    {
+        try
+        {
+            return value switch
+            {
+                null => 0,
+                int i => i,
+                long l => (int)l,
+                JValue j => j.Value<int>(),
+                string s when int.TryParse(s, out var parsed) => parsed,
+                _ => Convert.ToInt32(value)
+            };
+        }
+        catch (Exception ex) when (ex is FormatException or InvalidCastException or OverflowException)
+        {
+            return 0;
+        }
+    }
+
+    /// <summary>Aplica el bono por nivel a un combatiente ya construido (la velocidad no escala).</summary>
+    private static Unit EscalarBono(Unit unit, double multiplicador) => new()
+    {
+        Id = unit.Id,
+        Vida = (int)Math.Round(unit.Vida * multiplicador, MidpointRounding.AwayFromZero),
+        Ataque = (int)Math.Round(unit.Ataque * multiplicador, MidpointRounding.AwayFromZero),
+        Defensa = (int)Math.Round(unit.Defensa * multiplicador, MidpointRounding.AwayFromZero),
+        Velocidad = unit.Velocidad
+    };
+
     private static JObject NormalizeInventory(object? value)
     {
         var source = ToJObject(value);
@@ -554,6 +745,30 @@ public sealed class Combate
             disponibles.RemoveAt(idx);
         }
         return true;
+    }
+
+    private static int GetBalance(JObject saldos, string monedaId)
+    {
+        var currency = (saldos["monedas"] as JArray)?.OfType<JObject>()
+            .FirstOrDefault(x => string.Equals((string?)x["id"], monedaId, StringComparison.Ordinal));
+        return (int?)(currency?["cantidad"] ?? currency?["saldo"] ?? saldos[monedaId]) ?? 0;
+    }
+
+    private static void SetBalance(JObject saldos, string monedaId, int amount)
+    {
+        var currency = (saldos["monedas"] as JArray)?.OfType<JObject>()
+            .FirstOrDefault(x => string.Equals((string?)x["id"], monedaId, StringComparison.Ordinal));
+        if (currency != null)
+        {
+            if (currency.Property("cantidad") != null || currency.Property("saldo") == null)
+                currency["cantidad"] = amount;
+            else
+                currency["saldo"] = amount;
+        }
+        else
+        {
+            saldos[monedaId] = amount;
+        }
     }
 
     private static void AddBalance(JObject saldos, string monedaId, int cantidad)
@@ -634,8 +849,33 @@ public sealed class Combate
         public static Unit FromStats(string id, HeroStats s) =>
             new() { Id = id, Vida = s.Vida, Ataque = s.Ataque, Defensa = s.Defensa, Velocidad = s.Velocidad };
 
+        /// <summary>Stats de héroe escaladas por el bono por nivel (+5% por nivel sobre 1).</summary>
+        public static Unit FromStatsConBono(string id, HeroStats s, double multiplicador) =>
+            new()
+            {
+                Id = id,
+                Vida = Escalar(s.Vida, multiplicador),
+                Ataque = Escalar(s.Ataque, multiplicador),
+                Defensa = Escalar(s.Defensa, multiplicador),
+                Velocidad = s.Velocidad
+            };
+
         public static Unit FromStats(string id, RivalStats r) =>
             new() { Id = id, Vida = r.Vida, Ataque = r.Ataque, Defensa = r.Defensa, Velocidad = r.Velocidad };
+
+        /// <summary>Stats de rival escaladas por bono (la velocidad no se escala).</summary>
+        public static Unit FromStatsConBono(string id, RivalStats r, double multiplicador) =>
+            new()
+            {
+                Id = id,
+                Vida = Escalar(r.Vida, multiplicador),
+                Ataque = Escalar(r.Ataque, multiplicador),
+                Defensa = Escalar(r.Defensa, multiplicador),
+                Velocidad = r.Velocidad
+            };
+
+        private static int Escalar(int valor, double multiplicador) =>
+            (int)Math.Round(valor * multiplicador, MidpointRounding.AwayFromZero);
     }
 
     public sealed class TablaHeroes

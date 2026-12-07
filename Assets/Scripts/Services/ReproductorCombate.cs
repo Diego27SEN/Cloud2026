@@ -37,7 +37,20 @@ namespace Cloud2026.Services
         /// <summary>Último resultado resuelto por el servidor (null si no hay combate).</summary>
         public ResultadoCombate UltimoResultado { get; private set; }
 
+        /// <summary>Id de la última operación de combate resuelta (para idempotencia/repetición).</summary>
+        public string idOperacion { get; private set; }
+
         public bool EstaReproduciendo { get; private set; }
+
+        /// <summary>
+        /// Genera un id de operación nuevo y único. El servidor usa este id para garantizar la
+        /// idempotencia del combate: repetir el mismo id NO vuelve a otorgar recompensa.
+        /// </summary>
+        public string NuevaOperacion()
+        {
+            idOperacion = Guid.NewGuid().ToString("N");
+            return idOperacion;
+        }
 
         /// <summary>
         /// Resuelve un combate en el servidor y devuelve el resultado. NO lo reproduce;

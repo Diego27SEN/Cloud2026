@@ -1,40 +1,39 @@
-Implementa y verifica en vivo el Laboratorio 09 (Sistemas de Consulta de Rivales y Datos Públicos) partiendo de nuestro proyecto actual del Lab 08, siguiendo exactamente la guía GLAB-S09:
+Implementa y verifica en vivo el Laboratorio 10 (Backend de Progresión y Entrega Segura de Recompensas) partiendo de nuestro proyecto actual, siguiendo exactamente la guía GLAB-S10:
 
 1. Preparación de escena:
-   - En Assets/Scenes/MainFlow.unity, desactiva Lab08Pruebas (ejecutarPruebasReales = false o deshabilita el componente) para que no interfiera con las pruebas del Lab 09.
+   - En Assets/Scenes/MainFlow.unity, desactiva Lab09Pruebas (y Lab08Pruebas si sigue activo) para que no interfieran con las pruebas del Lab 10.
 
-2. Índice público y configuración de recompensa PvP (CLI + Remote Config):
-   - Crea el archivo de índice público S09-indice-nivel.json (en Assets/UGS/CloudSave/ o raíz del proyecto) para indexar la llave pública entera "nivel" (Id: "nivel_1", AccessClass: "public", EntityType: "player") y despliégalo con:
-     ugs cloud-save data index player create --visibility public --body S09-indice-nivel.json
-     Verifica con `ugs cloud-save data index list` que quede en status READY.
-   - Actualiza Assets/UGS/RemoteConfig/S08-rivales-npc.rc agregando la entrada "pvp" (recompensa_moneda: "ORO", recompensa_cantidad: 200, trofeos: 10) y despliégalo en `production` con `ugs deploy`.
+2. Configuración remota de progresión (CLI + Remote Config):
+   - Crea Assets/UGS/RemoteConfig/S10-progresion.rc con la llave JSON `progresion` y sus cuatro bloques:
+     * `experiencia`: { "victoria": 50, "derrota": 15, "porTurno": 1, "topeTurnos": 20, "caidosGanan": false }
+     * `niveles`: { "maximo": 10, "costoBase": 100, "bonoPorNivel": 0.05 }
+     * `botin`: { "tiradas": 1, "premios": [ { "id": "NADA", "tipo": "objeto", "cantidad": 0, "peso": 40 }, { "id": "CAJA_BASICA", "tipo": "objeto", "cantidad": 1, "peso": 40 }, { "id": "GEMAS", "tipo": "moneda", "cantidad": 5, "peso": 20 } ] }
+     * `nodos`: define el árbol de talentos con `TALENTO_ATAQUE_1` ("Ataque I", costo 100 ORO, nivelMinimo 1, requiere []), `TALENTO_ATAQUE_2` ("Ataque II", costo 300 ORO, nivelMinimo 2, requiere ["TALENTO_ATAQUE_1"]), `TALENTO_DEFENSA_1` ("Defensa I", costo 100 ORO, nivelMinimo 1, requiere []) y `TALENTO_MAESTRIA` ("Maestría", costo 500 ORO, nivelMinimo 3, requiere ["TALENTO_ATAQUE_2", "TALENTO_DEFENSA_1"]).
+   - Ejecuta `ugs deploy S10-progresion.rc --dry-run` y luego `ugs deploy S10-progresion.rc` para publicarla en `production`.
 
 3. Backend Cloud Code en Tienda/Project/:
-   - Crea Tienda/Project/Rivales.cs con la función `[CloudCodeFunction("BuscarRival")]`:
-     * Lee el nivel del solicitante desde su llave pública "nivel" (si no publicó defensa, devuelve Hubo=false).
-     * Amplía la franja progresivamente desde ±2 hasta FranjaMaxima=10 en pasos de 2 (`for (var franja = 2; franja <= 10; franja += 2)`), deteniéndose cuando haya al menos `CandidatosSuficientes = 2` tras excluir al propio jugador (`candidatos.RemoveAll(c => c.id == playerId)`).
-     * Consulta el índice público usando `QueryIndexBody` con `FieldFilter.OpEnum.GE` (nivel - franja) y `FieldFilter.OpEnum.LE` (nivel + franja), `returnKeys = ["defensa", "nivel"]` y `_api.CloudSaveData.QueryPublicPlayerDataAsync(...)`.
-     * Registra y devuelve en el resultado: `Hubo`, `Rival` (elegido al azar entre candidatos), `Franja`, `Candidatos`, `Consultas` (llamadas al servicio) y `LecturasConsumidas` (total de entradas devueltas incluyendo la propia).
-   - Actualiza Tienda/Project/Combate.cs en `ResolverCombate(equipo, idRival)` para soportar PvP contra un `playerId` real:
-     * Rechaza si `idRival == playerId` ("No puedes pelear contra tu propia defensa.").
-     * Si `idRival` no está en `rivales_npc`, lee la llave pública `"defensa"` del `idRival`. Si no existe, rechaza ("No hay ningún rival..."). Si `defensa.Equipo.Count == 0`, rechaza ("tiene la defensa vacía: no se puede atacar.").
-     * Lee el inventario `Protected` real del `idRival` y arma su equipo usando `tabla_heroes` de Remote Config (ignorando las stats que vengan en el JSON público). Si la defensa pública declara un héroe que el rival no posee en `Protected`, rechaza ("La defensa de «...» declara «...», que no está en su inventario.").
-     * Si el atacante gana, otorga la recompensa de `pvp` (+200 ORO y +10 trofeos).
-   - Agrega pruebas unitarias en Tienda/TestProject/UnitTest.cs para la lógica nueva, ejecuta `dotnet build` y `dotnet test`, y despliega el módulo con `ugs deploy Tienda.sln` verificando los 6 endpoints con `ugs cloud-code modules get Tienda`.
+   - Convierte `Combate` en `partial class` y crea `Tienda/Project/Progresion.cs` implementando:
+     * `ReglasProgresion.ExperienciaDelCombate(cfg, victoria, turnos)`: base (victoria o derrota) + `porTurno * Math.Min(turnos, topeTurnos)`. Si `caidosGanan == false`, los héroes con `VidaFinalPropio[i] <= 0` no ganan XP; la cuenta siempre gana XP.
+     * `ReglasProgresion.Aplicar(niveles, nivel, experiencia, ganada)`: bucle `while (nivel < niveles.Maximo && total >= CostoParaSubir(niveles, nivel))` donde el costo es `costoBase * n * n`, conservando el sobrante y descartando XP si alcanza el nivel máximo.
+     * Aplicación del `bonoPorNivel` (+5 % por cada nivel sobre nivel 1) a las estadísticas base leídas de `tabla_heroes` al armar el equipo propio y rival.
+     * `ReglasProgresion.TirarBotin(botin, semilla)`: usa `new Random(semilla ^ 0x5EED)` solo si hubo victoria; si `cantidad == 0` ("NADA") no entrega ítem/moneda.
+     * Función `[CloudCodeFunction("DesbloquearNodo")]` que recibe `(IExecutionContext context, string idNodo)`: valida en `progresion` y en el estado `Protected` que el nodo exista, no esté ya desbloqueado, cumpla prerrequisitos (`requiere`), nivel de cuenta mínimo y saldo suficiente; descuenta el costo, agrega el nodo a `progreso.Desbloqueos` y guarda en `Protected`.
+   - Actualiza `ResolverCombate(equipo, idRival, idOperacion)` en `Tienda/Project/Combate.cs`:
+     * Idempotencia por `idOperacion` (guardando los últimos 20 IDs en `operaciones`): si `idOperacion` ya existe en `operaciones`, devuelve `Repetida = true` con el mismo resultado (reconstruido desde `ultimo_combate` si fue la última pelea) sin volver a premiar, dar XP ni escribir en Cloud Save.
+     * En una pelea nueva, calcula XP, sube niveles en bucle de héroes supervivientes y de la cuenta (`perfil`), tira botín con la semilla, registra `idOperacion` en `operaciones` y guarda las **6 llaves `Protected`** (`saldos`, `inventario`, `progreso`, `perfil`, `operaciones`, `ultimo_combate`) en una sola llamada `SetProtectedItemBatchAsync` con sus write locks.
+   - Agrega las 13 pruebas unitarias nuevas de progresión en `Tienda/TestProject/UnitTest.cs` (20 pruebas totales), ejecuta `dotnet build` y `dotnet test` (20/20 superadas), despliega con `ugs deploy Tienda.sln` y verifica los 7 endpoints con `ugs cloud-code modules get Tienda`.
 
 4. Cliente Unity (Assets/Scripts/Services/):
-   - Verifica o crea los modelos `DefensaPublica` y llaves `Llaves.Defensa = "defensa"` y `Llaves.Nivel = "nivel"`.
-   - Crea `RivalesCliente.cs` con:
-     * `PublicarDefensaAsync(nombre, equipo, nivel)` que guarda `"defensa"` y `"nivel"` en una sola llamada `CloudSaveService.Instance.Data.Player.SaveAsync(..., new SaveOptions(new PublicWriteAccessClassOptions()))`.
-     * `LeerDefensaDeAsync(playerId)` usando `new LoadOptions(new PublicReadAccessClassOptions(playerId))`.
-     * `BuscarRivalAsync()` llamando a `Tienda.BuscarRival`.
-   - Crea `Lab09Pruebas.cs` (prefijo `[L09]` en todos los logs) y añádelo a `GameBootstrap` en `MainFlow.unity` para ejecutar automáticamente en Play Mode contra `production`:
-     a) Crear/autenticar al menos 4 perfiles distintos mediante `SwitchProfile` + `SignInAnonymouslyAsync`: jugadores B (nivel 21, con HEROE_GUERRERO), C (nivel 28, con HEROE_GUERRERO), D (nivel 20, defensa vacía `equipo: []`) y A (nivel 20, con HEROE_GUERRERO), comprando su héroe si no lo tienen.
-     b) Verificar desde A que puede leer la defensa pública de B, y demostrar que intentar escribir en la defensa pública de B (petición HTTP cruda con token de A) devuelve HTTP 403 (`not permitted to access this user's data`).
-     c) Ejecutar `BuscarRival` desde A (nivel 20): verificar `Hubo=True`, que se excluyó a sí mismo, franja ±2, candidatos, consultas y lecturas, y enfrentar a A contra el rival real mediante `ReproductorCombate.PelearAsync`.
-     d) Probar caso límite: A enfrenta a D (defensa vacía) -> rechazado sin escribir nada.
-     e) Probar caso límite de franja máxima: A publica nivel 50 y llama a `BuscarRival` -> `Hubo=False`, franja ±10, 6 consultas, 5 lecturas ("No hay rivales entre los niveles 40 y 60.").
-     f) Probar 2 trampas: (1) B publica defensa declarando `HEROE_COLOSO` sin tenerlo y A intenta atacarlo -> rechazado; (2) A intenta llamar a `ResolverCombate` contra su propio `playerId` -> rechazado.
-     g) Restaurar el perfil original de A al finalizar y mostrar resumen de estado final.
+   - Actualiza `ReproductorCombate.cs` con `NuevaOperacion()` (GUID) y envío de `idOperacion` en `PelearAsync`.
+   - Crea `ProgresionCliente.cs` con `RefrescarAsync()` (leyendo `perfil`, `progreso` e `inventario` desde `Protected`) y `DesbloquearNodoAsync(string idNodo)`.
+   - Crea `Lab10Pruebas.cs` (logs con prefijo `[L10]`) y añádelo a `GameBootstrap` en `MainFlow.unity` para ejecutar en Play Mode contra `production`:
+     a) Usar un perfil de prueba limpio (o nuevo perfil `lab10_a`) con `HEROE_GUERRERO` nivel 1 y saldo inicial, e imprimir estado **ANTES** (`cuenta nivel 1 (0 xp)`, `guerrero n1 0xp`, objetos, nodos).
+     b) Ejecutar Combate 1 contra `bandidos` con un `idOperacion` -> verificar victoria, XP ganada y botín.
+     c) Reintentar Combate 1 con el **mismo `idOperacion`** -> verificar `Repetida = True`, mismo battle log, misma XP/botín y saldo sin cambio.
+     d) Ejecutar Combate 2 y Combate 3 contra `bandidos` -> verificar subida de nivel del héroe y de la cuenta (`1 -> 2`) y obtención de botín.
+     e) Trampa 1: intentar enviar parámetros falsos (`experiencia=99999`, `nivel=10`, `victoria=true`) en la llamada de combate -> el servidor los ignora y calcula XP normal.
+     f) Flujo de nodos: `DesbloquearNodo("TALENTO_ATAQUE_2")` (rechazado por faltar `TALENTO_ATAQUE_1`), `DesbloquearNodo("TALENTO_MAESTRIA")` (rechazado por prerrequisitos), `DesbloquearNodo("TALENTO_ATAQUE_1")` (hecho por 100 ORO), repetir `TALENTO_ATAQUE_1` (rechazado por ya estar desbloqueado), `DesbloquearNodo("TALENTO_ATAQUE_2")` (hecho por 300 ORO al ser nivel 2), y `DesbloquearNodo("NODO_QUE_NO_EXISTE")` (rechazado).
+     g) Trampa 2: escribir nodos falsos en la clase `Default` de Cloud Save e intentar desbloquear `TALENTO_MAESTRIA` -> rechazado porque el servidor lee `Protected`.
+     h) Imprimir estado **DESPUÉS** (`cuenta nivel 2`, `guerrero n2`, objetos, nodos desbloqueados y saldos).
 
-5. Ejecuta `Lab09Pruebas` en Unity Play Mode contra `production` y muéstrame las salidas de CLI, tests y logs `[L09]` completos.
+5. Ejecuta `Lab10Pruebas` en Unity Play Mode contra `production` (si da 504 por arranque en frío, reintenta) y muéstrame los resultados de CLI, tests y logs `[L10]`.

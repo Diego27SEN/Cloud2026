@@ -12110,6 +12110,7 @@ GameObject:
   - component: {fileID: 1897824350}
   - component: {fileID: 1897824351}
   - component: {fileID: 1897824352}
+  - component: {fileID: 1897824353}
   m_Layer: 0
   m_Name: GameBootstrap
   m_TagString: Untagged
@@ -12266,6 +12267,19 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: fc072f8ed66891c4dacf877992937979, type: 3}
   m_Name: 
   m_EditorClassIdentifier: Cloud2026.Runtime::Cloud2026.Services.Lab09Pruebas
+  ejecutarPruebasReales: 0
+--- !u!114 &1897824353
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 1897824341}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 1a9b790952694ca78c4947882c1b6601, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: Cloud2026.Runtime::Cloud2026.Services.Lab10Pruebas
   ejecutarPruebasReales: 1
 --- !u!1 &1992188251
 GameObject:
