@@ -444,3 +444,151 @@ public class RankingTests
     }
 }
 
+/// <summary>
+/// Pruebas de las reglas puras del evento de LiveOps (Lab 12): factor de daño, descuento de tienda
+/// y botín exclusivo. Verifican que el servidor sea la única autoridad sobre el valor otorgado.
+/// </summary>
+public class EventoTests
+{
+    private static CampanaEvento Campana(bool activo = true, double mult = 1.25, double descuento = 0.3) => new()
+    {
+        Activo = activo,
+        Id = "festival_nube",
+        Nombre = "Festival de la Nube",
+        MultiplicadorDano = mult,
+        DescuentoTienda = descuento,
+        HeroesEspeciales = new List<string> { "HEROE_MAGO" },
+        BotinExclusivo = new List<PremioBotin>
+        {
+            new() { Id = "EMBLEMA_FESTIVAL", Tipo = "objeto", Cantidad = 1, Peso = 1 }
+        }
+    };
+
+    // 32) Campaña inactiva: el factor de daño es neutro (x1.0).
+    [Test]
+    public void FactorDano_Inactiva_EsUno()
+    {
+        Assert.That(Campana(activo: false).FactorDano, Is.EqualTo(1.0));
+    }
+
+    // 33) Campaña activa: el factor de daño es el multiplicador declarado.
+    [Test]
+    public void FactorDano_Activa_UsaMultiplicador()
+    {
+        Assert.That(Campana(activo: true, mult: 1.25).FactorDano, Is.EqualTo(1.25));
+    }
+
+    // 34) Multiplicador inválido (<= 0) en campaña activa: cae a x1.0 (nunca anula el daño).
+    [Test]
+    public void FactorDano_MultiplicadorInvalido_EsUno()
+    {
+        Assert.That(Campana(activo: true, mult: 0).FactorDano, Is.EqualTo(1.0));
+    }
+
+    // 35) Descuento SOLO aplica al héroe especial declarado por el evento.
+    [Test]
+    public void PrecioConDescuento_HeroeEspecial_AplicaDescuento()
+    {
+        var precio = Campana().PrecioConDescuento("HEROE_MAGO", 1000);
+        Assert.That(precio, Is.EqualTo(700));
+    }
+
+    // 36) Descuento NO aplica a un héroe fuera del set especial (precio base intacto).
+    [Test]
+    public void PrecioConDescuento_HeroeNormal_NoDescuenta()
+    {
+        var precio = Campana().PrecioConDescuento("HEROE_GUERRERO", 1000);
+        Assert.That(precio, Is.EqualTo(1000));
+    }
+
+    // 37) Campaña inactiva: aunque el ítem sea especial, no hay descuento.
+    [Test]
+    public void PrecioConDescuento_Inactiva_NoDescuenta()
+    {
+        var precio = Campana(activo: false).PrecioConDescuento("HEROE_MAGO", 1000);
+        Assert.That(precio, Is.EqualTo(1000));
+    }
+
+    // 38) Botín con evento activo: la tabla base gana el premio exclusivo sin mutar la original.
+    [Test]
+    public void BotinConEvento_Activa_AgregaPremioExclusivo()
+    {
+        var baseBotin = new BotinConfig
+        {
+            Tiradas = 1,
+            Premios = new List<PremioBotin> { new() { Id = "ORO", Tipo = "moneda", Cantidad = 50, Peso = 1 } }
+        };
+
+        var efectivo = Campana().BotinConEvento(baseBotin);
+
+        Assert.That(baseBotin.Premios.Count, Is.EqualTo(1));
+        Assert.That(efectivo.Premios.Count, Is.EqualTo(2));
+        Assert.That(efectivo.Premios.Any(p => p.Id == "EMBLEMA_FESTIVAL"), Is.True);
+    }
+
+    // 39) Botín con evento inactivo: la tabla base se devuelve sin cambios.
+    [Test]
+    public void BotinConEvento_Inactiva_DevuelveBase()
+    {
+        var baseBotin = new BotinConfig
+        {
+            Tiradas = 1,
+            Premios = new List<PremioBotin> { new() { Id = "ORO", Tipo = "moneda", Cantidad = 50, Peso = 1 } }
+        };
+
+        var efectivo = Campana(activo: false).BotinConEvento(baseBotin);
+
+        Assert.That(efectivo.Premios.Count, Is.EqualTo(1));
+    }
+
+    // 40) Ventana de tiempo: el reloj del servidor ANTES del inicio deja la campaña apagada.
+    [Test]
+    public void AplicarVentana_AntesDelInicio_ApagaCampana()
+    {
+        var campana = Campana();
+        campana.InicioUtc = "2026-12-07T05:10:00Z";
+        campana.FinUtc = "2026-12-07T05:17:00Z";
+
+        var ahora = DateTimeOffset.Parse("2026-12-07T05:00:00Z", System.Globalization.CultureInfo.InvariantCulture);
+        var resultado = CampanasEvento.AplicarVentana(campana, ahora);
+
+        Assert.That(resultado.Activo, Is.False);
+    }
+
+    // 41) Ventana de tiempo: dentro de la ventana del servidor la campaña sigue activa.
+    [Test]
+    public void AplicarVentana_DentroDeVentana_MantieneActiva()
+    {
+        var campana = Campana();
+        campana.InicioUtc = "2026-12-07T05:10:00Z";
+        campana.FinUtc = "2026-12-07T05:17:00Z";
+
+        var ahora = DateTimeOffset.Parse("2026-12-07T05:12:00Z", System.Globalization.CultureInfo.InvariantCulture);
+        var resultado = CampanasEvento.AplicarVentana(campana, ahora);
+
+        Assert.That(resultado.Activo, Is.True);
+    }
+
+    // 42) Ventana de tiempo: después del fin, la campaña se apaga aunque el flag diga activo.
+    [Test]
+    public void AplicarVentana_DespuesDelFin_ApagaCampana()
+    {
+        var campana = Campana();
+        campana.InicioUtc = "2026-12-07T05:10:00Z";
+        campana.FinUtc = "2026-12-07T05:17:00Z";
+
+        var ahora = DateTimeOffset.Parse("2026-12-07T05:30:00Z", System.Globalization.CultureInfo.InvariantCulture);
+        var resultado = CampanasEvento.AplicarVentana(campana, ahora);
+
+        Assert.That(resultado.Activo, Is.False);
+    }
+
+    // 43) Segmento de bienvenida: nivel 1 es "nuevo"; nivel 2 ya no.
+    [Test]
+    public void EsNuevo_SoloNivelBajo()
+    {
+        Assert.That(CampanasEvento.EsNuevo(1), Is.True);
+        Assert.That(CampanasEvento.EsNuevo(2), Is.False);
+    }
+}
+

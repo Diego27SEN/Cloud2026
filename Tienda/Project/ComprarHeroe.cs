@@ -99,11 +99,19 @@ public sealed class Tienda
                 item = purchase.EntregaItem, balance = (JObject)balances.DeepClone() };
 
         var balance = GetBalance(balances, purchase.CuestaMoneda);
-        if (balance < purchase.CuestaCantidad)
-            return Result(false, "fondos_insuficientes", idOperacion,
-                new { moneda = purchase.CuestaMoneda, disponible = balance, requerido = purchase.CuestaCantidad });
 
-        SetBalance(balances, purchase.CuestaMoneda, balance - purchase.CuestaCantidad);
+        // ---- Evento de LiveOps (Lab 12): descuento autoritativo del servidor ----
+        // El precio base viene del catálogo; si hay una campaña activa que descuenta este ítem,
+        // el precio final se calcula aquí (nunca en el cliente) antes de validar saldo y cobrar.
+        var (evento, _) = await CampanasEvento.LeerAsync(api, context, playerId, esNuevo: false);
+        var precioFinal = (int)evento.PrecioConDescuento(purchase.EntregaItem!, purchase.CuestaCantidad);
+
+        if (balance < precioFinal)
+            return Result(false, "fondos_insuficientes", idOperacion,
+                new { moneda = purchase.CuestaMoneda, disponible = balance, requerido = precioFinal,
+                      precioBase = purchase.CuestaCantidad, descuentoAplicado = purchase.CuestaCantidad - precioFinal });
+
+        SetBalance(balances, purchase.CuestaMoneda, balance - precioFinal);
         var collection = purchase.EntregaItem.StartsWith("HEROE_", StringComparison.Ordinal)
             ? (JArray)inventory["heroes"]!
             : (JArray)inventory["objetos"]!;
@@ -129,7 +137,8 @@ public sealed class Tienda
         }
 
         return new { success = true, code = "compra_exitosa", idOperacion, item = purchase.EntregaItem,
-            moneda = purchase.CuestaMoneda, costo = purchase.CuestaCantidad, balance = (JObject)balances.DeepClone() };
+            moneda = purchase.CuestaMoneda, costo = precioFinal, precioBase = purchase.CuestaCantidad,
+            descuentoAplicado = purchase.CuestaCantidad - precioFinal, balance = (JObject)balances.DeepClone() };
     }
 
     private static object Result(bool success, string code, string? operationId, object? details = null) =>

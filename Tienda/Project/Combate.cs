@@ -139,6 +139,22 @@ public sealed partial class Combate
             rosterPropio.Add(Unit.FromStatsConBono(itemId, stats, multHeroe));
         }
 
+        // ---- Evento de LiveOps (Lab 12): factor de daño autoritativo del servidor ----
+        // Se lee Remote Config con el segmento del jugador; si la campaña está activa y dentro de
+        // su ventana de tiempo de servidor, el roster propio escala su daño (ataque) por el factor.
+        var nivelCuentaEvento = (int?)(perfil["nivel"] ?? 1) ?? 1;
+        var (evento, _) = await CampanasEvento.LeerAsync(api, context, playerId,
+            CampanasEvento.EsNuevo(nivelCuentaEvento));
+        if (evento.Activo && evento.FactorDano > 1.0)
+        {
+            for (var i = 0; i < rosterPropio.Count; i++)
+            {
+                var u = rosterPropio[i];
+                u.Ataque = (int)Math.Round(u.Ataque * evento.FactorDano, MidpointRounding.AwayFromZero);
+                rosterPropio[i] = u;
+            }
+        }
+
         // Bono del rival: en PvP se usa el nivel del rival (de su defensa pública); un NPC va sin bono.
         var nivelRival = 1;
 
@@ -255,7 +271,9 @@ public sealed partial class Combate
         var botinObj = new JArray();
         if (victoria)
         {
-            var premios = ReglasProgresion.TirarBotin(progresion.Botin, semilla);
+            // Botín efectivo: la tabla base con los premios exclusivos del evento activo (si lo hay).
+            var tablaBotin = evento.BotinConEvento(progresion.Botin);
+            var premios = ReglasProgresion.TirarBotin(tablaBotin, semilla);
             foreach (var premio in premios)
             {
                 if (string.Equals(premio.Tipo, "moneda", StringComparison.OrdinalIgnoreCase))

@@ -1,0 +1,13 @@
+{
+  "activo": true,
+  "id": "festival_nube",
+  "nombre": "Festival de la Nube",
+  "inicioUtc": "2026-12-07T05:10:00Z",
+  "finUtc": "2026-12-07T05:17:00Z",
+  "multiplicadorDano": 1.25,
+  "descuentoTienda": 0.3,
+  "heroesEspeciales": ["HEROE_MAGO"],
+  "botinExclusivo": [
+    { "id": "EMBLEMA_FESTIVAL", "tipo": "objeto", "cantidad": 1, "peso": 100 }
+  ]
+}
