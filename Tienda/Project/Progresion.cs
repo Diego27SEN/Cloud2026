@@ -66,6 +66,21 @@ public static class ReglasProgresion
         niveles.CostoBase * nivel * nivel;
 
     /// <summary>
+    /// Cambio autoritativo de trofeos tras un combate. Si hubo <paramref name="victoria"/> se
+    /// suman los trofeos del rival. Si no, se resta la mitad (redondeada hacia abajo) de los
+    /// trofeos del rival, pero sin bajar de cero ni gastar más trofeos de los que se tienen:
+    /// <c>-min(max(0, trofeosActuales), trofeosDelRival / 2)</c>.
+    /// </summary>
+    public static int CambioDeTrofeos(int trofeosActuales, bool victoria, int trofeosDelRival)
+    {
+        if (victoria)
+            return trofeosDelRival;
+
+        var perdida = Math.Min(Math.Max(0, trofeosActuales), trofeosDelRival / 2);
+        return -perdida;
+    }
+
+    /// <summary>
     /// Multiplicador de estadísticas por el bono por nivel: +<c>bonoPorNivel</c> por cada nivel
     /// por encima del 1 (nivel 1 => x1.0, nivel 3 => x1.0 + 2*bono).
     /// </summary>

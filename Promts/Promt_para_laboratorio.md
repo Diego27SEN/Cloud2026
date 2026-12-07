@@ -1,39 +1,40 @@
-Implementa y verifica en vivo el Laboratorio 10 (Backend de Progresión y Entrega Segura de Recompensas) partiendo de nuestro proyecto actual, siguiendo exactamente la guía GLAB-S10:
+Implementa y verifica en vivo el Laboratorio 11 (Implementación e Integración de Rankings en Tiempo Real) partiendo de nuestro proyecto actual, siguiendo exactamente la guía GLAB-S11:
 
-1. Preparación de escena:
-   - En Assets/Scenes/MainFlow.unity, desactiva Lab09Pruebas (y Lab08Pruebas si sigue activo) para que no interfieran con las pruebas del Lab 10.
+1. Preparación de escena y paquete de Unity:
+   - En Assets/Scenes/MainFlow.unity, desactiva Lab10Pruebas (y Lab08Pruebas/Lab09Pruebas si siguen activos) para que no interfieran con el Lab 11.
+   - Verifica en Packages/manifest.json que esté instalado `com.unity.services.leaderboards` (versión 2.3.4 o compatible del Unity Registry).
 
-2. Configuración remota de progresión (CLI + Remote Config):
-   - Crea Assets/UGS/RemoteConfig/S10-progresion.rc con la llave JSON `progresion` y sus cuatro bloques:
-     * `experiencia`: { "victoria": 50, "derrota": 15, "porTurno": 1, "topeTurnos": 20, "caidosGanan": false }
-     * `niveles`: { "maximo": 10, "costoBase": 100, "bonoPorNivel": 0.05 }
-     * `botin`: { "tiradas": 1, "premios": [ { "id": "NADA", "tipo": "objeto", "cantidad": 0, "peso": 40 }, { "id": "CAJA_BASICA", "tipo": "objeto", "cantidad": 1, "peso": 40 }, { "id": "GEMAS", "tipo": "moneda", "cantidad": 5, "peso": 20 } ] }
-     * `nodos`: define el árbol de talentos con `TALENTO_ATAQUE_1` ("Ataque I", costo 100 ORO, nivelMinimo 1, requiere []), `TALENTO_ATAQUE_2` ("Ataque II", costo 300 ORO, nivelMinimo 2, requiere ["TALENTO_ATAQUE_1"]), `TALENTO_DEFENSA_1` ("Defensa I", costo 100 ORO, nivelMinimo 1, requiere []) y `TALENTO_MAESTRIA` ("Maestría", costo 500 ORO, nivelMinimo 3, requiere ["TALENTO_ATAQUE_2", "TALENTO_DEFENSA_1"]).
-   - Ejecuta `ugs deploy S10-progresion.rc --dry-run` y luego `ugs deploy S10-progresion.rc` para publicarla en `production`.
+2. Tabla de clasificación, configuración de temporada y políticas (CLI):
+   - Verifica permisos ejecutando `ugs leaderboards list` (si falta el rol Leaderboards Admin en la cuenta de servicio, indícamelo).
+   - Crea `Assets/UGS/Leaderboards/trofeos_dvsc.lb` (o en la ruta UGS del proyecto) con id `trofeos_dvsc`: `sortOrder: "desc"`, `updateType: "keepLatest"`, reinicio mensual (`schedule: "0 0 1 * *"`, `start` en una fecha futura como `"2027-01-01T05:00:00Z"`, `archive: true`) y `tieringConfig` por rango (`Oro` cutoff 2, `Plata` cutoff 9, `Bronce`). Despliégalo con `ugs deploy trofeos_dvsc.lb` y compruébalo con `ugs leaderboards get trofeos_dvsc`.
+   - Crea `Assets/UGS/RemoteConfig/S11-temporada.rc` con la llave JSON `temporada` (nombre `"Temporada 1"`, tabla `"trofeos_dvsc"` y premios por nivel: `"Oro": "Corona de oro (+20 GEMAS)"`, `"Plata": "Cofre de plata (+10 GEMAS)"`, `"Bronce": "Bolsa de bronce (+100 ORO)"`) y despliégalo en `production` con `ugs deploy S11-temporada.rc`.
+   - Crea `Assets/UGS/AccessControl/S11-politica-ranking.ac` con la política `DenyPlayerWriteLeaderboards` (`Effect: "Deny"`, `Action: ["Write"]`, `Principal: "Player"`, `Resource: "urn:ugs:leaderboards:/*"`) y `S11-quitar-politica.json` (`{"statementIDs":["DenyPlayerWriteLeaderboards"]}`). OJO: despliega `S11-politica-ranking.ac` solo DESPUÉS de probar el intento sin política (Paso 8), para evidenciar tanto el antes (aceptado) como el después (rechazado).
 
 3. Backend Cloud Code en Tienda/Project/:
-   - Convierte `Combate` en `partial class` y crea `Tienda/Project/Progresion.cs` implementando:
-     * `ReglasProgresion.ExperienciaDelCombate(cfg, victoria, turnos)`: base (victoria o derrota) + `porTurno * Math.Min(turnos, topeTurnos)`. Si `caidosGanan == false`, los héroes con `VidaFinalPropio[i] <= 0` no ganan XP; la cuenta siempre gana XP.
-     * `ReglasProgresion.Aplicar(niveles, nivel, experiencia, ganada)`: bucle `while (nivel < niveles.Maximo && total >= CostoParaSubir(niveles, nivel))` donde el costo es `costoBase * n * n`, conservando el sobrante y descartando XP si alcanza el nivel máximo.
-     * Aplicación del `bonoPorNivel` (+5 % por cada nivel sobre nivel 1) a las estadísticas base leídas de `tabla_heroes` al armar el equipo propio y rival.
-     * `ReglasProgresion.TirarBotin(botin, semilla)`: usa `new Random(semilla ^ 0x5EED)` solo si hubo victoria; si `cantidad == 0` ("NADA") no entrega ítem/moneda.
-     * Función `[CloudCodeFunction("DesbloquearNodo")]` que recibe `(IExecutionContext context, string idNodo)`: valida en `progresion` y en el estado `Protected` que el nodo exista, no esté ya desbloqueado, cumpla prerrequisitos (`requiere`), nivel de cuenta mínimo y saldo suficiente; descuenta el costo, agrega el nodo a `progreso.Desbloqueos` y guarda en `Protected`.
-   - Actualiza `ResolverCombate(equipo, idRival, idOperacion)` en `Tienda/Project/Combate.cs`:
-     * Idempotencia por `idOperacion` (guardando los últimos 20 IDs en `operaciones`): si `idOperacion` ya existe en `operaciones`, devuelve `Repetida = true` con el mismo resultado (reconstruido desde `ultimo_combate` si fue la última pelea) sin volver a premiar, dar XP ni escribir en Cloud Save.
-     * En una pelea nueva, calcula XP, sube niveles en bucle de héroes supervivientes y de la cuenta (`perfil`), tira botín con la semilla, registra `idOperacion` en `operaciones` y guarda las **6 llaves `Protected`** (`saldos`, `inventario`, `progreso`, `perfil`, `operaciones`, `ultimo_combate`) en una sola llamada `SetProtectedItemBatchAsync` con sus write locks.
-   - Agrega las 13 pruebas unitarias nuevas de progresión en `Tienda/TestProject/UnitTest.cs` (20 pruebas totales), ejecuta `dotnet build` y `dotnet test` (20/20 superadas), despliega con `ugs deploy Tienda.sln` y verifica los 7 endpoints con `ugs cloud-code modules get Tienda`.
+   - En `Tienda/Project/Progresion.cs`, añade `ReglasProgresion.CambioDeTrofeos(int trofeosActuales, bool victoria, int trofeosDelRival)`:
+     * Si `victoria` es true, suma `trofeosDelRival`.
+     * Si `victoria` es false, resta la mitad con suelo en cero: `-Math.Min(Math.Max(0, trofeosActuales), trofeosDelRival / 2)`.
+   - Crea `Tienda/Project/Ranking.cs`:
+     * `PublicarTrofeosAsync(context, playerId, trofeosTotales)`: publica el TOTAL de trofeos en `"trofeos_dvsc"` usando `_api.Leaderboards.AddLeaderboardPlayerScoreAsync(context, context.ServiceToken, Guid.Parse(context.ProjectId), "trofeos_dvsc", playerId, new AddLeaderboardScore(trofeosTotales, null, null))` y devuelve `r.Data.Rank + 1` (si falla, devuelve `0` sin abortar el combate).
+     * Función `[CloudCodeFunction("VistaTemporada")]`: consulta el cierre (`nextReset`) mediante `HttpClient` al endpoint REST `GET https://leaderboards.services.api.unity.com/v1/projects/{projectId}/leaderboards/trofeos_dvsc/versions` (evitando el fallo de deserialización de `GetLeaderboardVersionsAsync` sin versiones archivadas), calcula `SegundosRestantes` contra `DateTime.UtcNow` (hora del servidor), obtiene puesto (`Rank + 1`), puntaje y `Tier` del jugador con `GetLeaderboardPlayerScoreAsync`, cruza el `Tier` con la llave `temporada` de Remote Config y devuelve puesto, trofeos, tier, premio, fecha de cierre y tiempo restante.
+   - Actualiza `ResolverCombate` en `Tienda/Project/Combate.cs`:
+     * Calcula `TrofeosCambio` con `ReglasProgresion.CambioDeTrofeos`, actualiza `estado.Progreso.Trofeos`, guarda el estado (`EscribirEstadoAsync`) y luego llama a `PublicarTrofeosAsync` con el total de trofeos guardando `resultado.PuestoEnRanking`.
+   - Añade pruebas unitarias en `Tienda/TestProject/UnitTest.cs` (incluyendo una simulación de 10 000 combates aleatorios verificando que los trofeos nunca bajen de 0), ejecuta `dotnet build` y `dotnet test`, despliega con `ugs deploy Tienda.sln` y verifica los **8 endpoints** con `ugs cloud-code modules get Tienda`.
 
 4. Cliente Unity (Assets/Scripts/Services/):
-   - Actualiza `ReproductorCombate.cs` con `NuevaOperacion()` (GUID) y envío de `idOperacion` en `PelearAsync`.
-   - Crea `ProgresionCliente.cs` con `RefrescarAsync()` (leyendo `perfil`, `progreso` e `inventario` desde `Protected`) y `DesbloquearNodoAsync(string idNodo)`.
-   - Crea `Lab10Pruebas.cs` (logs con prefijo `[L10]`) y añádelo a `GameBootstrap` en `MainFlow.unity` para ejecutar en Play Mode contra `production`:
-     a) Usar un perfil de prueba limpio (o nuevo perfil `lab10_a`) con `HEROE_GUERRERO` nivel 1 y saldo inicial, e imprimir estado **ANTES** (`cuenta nivel 1 (0 xp)`, `guerrero n1 0xp`, objetos, nodos).
-     b) Ejecutar Combate 1 contra `bandidos` con un `idOperacion` -> verificar victoria, XP ganada y botín.
-     c) Reintentar Combate 1 con el **mismo `idOperacion`** -> verificar `Repetida = True`, mismo battle log, misma XP/botín y saldo sin cambio.
-     d) Ejecutar Combate 2 y Combate 3 contra `bandidos` -> verificar subida de nivel del héroe y de la cuenta (`1 -> 2`) y obtención de botín.
-     e) Trampa 1: intentar enviar parámetros falsos (`experiencia=99999`, `nivel=10`, `victoria=true`) en la llamada de combate -> el servidor los ignora y calcula XP normal.
-     f) Flujo de nodos: `DesbloquearNodo("TALENTO_ATAQUE_2")` (rechazado por faltar `TALENTO_ATAQUE_1`), `DesbloquearNodo("TALENTO_MAESTRIA")` (rechazado por prerrequisitos), `DesbloquearNodo("TALENTO_ATAQUE_1")` (hecho por 100 ORO), repetir `TALENTO_ATAQUE_1` (rechazado por ya estar desbloqueado), `DesbloquearNodo("TALENTO_ATAQUE_2")` (hecho por 300 ORO al ser nivel 2), y `DesbloquearNodo("NODO_QUE_NO_EXISTE")` (rechazado).
-     g) Trampa 2: escribir nodos falsos en la clase `Default` de Cloud Save e intentar desbloquear `TALENTO_MAESTRIA` -> rechazado porque el servidor lee `Protected`.
-     h) Imprimir estado **DESPUÉS** (`cuenta nivel 2`, `guerrero n2`, objetos, nodos desbloqueados y saldos).
+   - Crea `RankingCliente.cs` con:
+     * `RefrescarTopAsync()` -> `LeaderboardsService.Instance.GetScoresAsync("trofeos_dvsc", new GetScoresOptions { Offset = 0, Limit = 10 })`.
+     * `ObtenerPosicionPropiaAsync()` -> `LeaderboardsService.Instance.GetPlayerScoreAsync("trofeos_dvsc")` (manejando HTTP 404 como "sin clasificar").
+     * `ObtenerVecinosAsync()` -> `LeaderboardsService.Instance.GetPlayerRangeAsync("trofeos_dvsc", new GetPlayerRangeOptions { RangeLimit = 5 })`.
+     * `VistaTemporadaAsync()` -> invoca `Tienda.VistaTemporada`.
+   - Crea `Lab11Pruebas.cs` (prefijo `[L11]` en todos los logs) y conéctalo a `GameBootstrap` en `MainFlow.unity` para ejecutar en Play Mode contra `production`:
+     a) Autenticar 4 perfiles con nombre (`UpdatePlayerNameAsync` una sola vez si no tienen nombre): `Bruno`, `Carla`, `Dana` y `Ana`, asegurándoles `HEROE_GUERRERO` para pelear.
+     b) Ejecutar combates secuenciales: Bruno gana 3 veces contra `bandidos` (5 -> 10 -> 15 trofeos), Carla gana 2 veces contra `bandidos` (5 -> 10 trofeos), Dana pierde contra `guardia_real` (0 -> 0 trofeos), Ana gana contra `bandidos` (+5 -> 5) y luego pierde contra `guardia_real` (-5 -> 0, demostrando el suelo en cero).
+     c) Consultar y loguear las 3 vistas desde Ana: Top 10 (`Rank + 1`, nombre, score, tier), puesto propio y vecinos (`RangeLimit = 5`).
+     d) Paso 8 (ANTES de la política): desde Ana, llamar directamente a `LeaderboardsService.Instance.AddPlayerScoreAsync("trofeos_dvsc", 9999)` -> comprobar que la tabla lo ACEPTA (puesto 1º con 9999) y llamar a `VistaTemporadaAsync()` mostrando puesto 1º, Oro, premio y cierre con hora del servidor.
 
-5. Ejecuta `Lab10Pruebas` en Unity Play Mode contra `production` (si da 504 por arranque en frío, reintenta) y muéstrame los resultados de CLI, tests y logs `[L10]`.
+5. Ejecución completa (Antes y Después de Access Control):
+   - Ejecuta `Lab11Pruebas` en Unity Play Mode (sin la política) y captura los logs `[L11]`.
+   - Luego despliega `ugs deploy S11-politica-ranking.ac` desde la terminal y vuelve a ejecutar `Lab11Pruebas` (o un método de verificación post-política) en Play Mode comprobando que `AddPlayerScoreAsync("trofeos_dvsc", 9999)` ahora es RECHAZADO con `"Access has been restricted"`, mientras que un nuevo combate de Ana (`ResolverCombate`) sí publica desde el servidor y sobrescribe el 9999 con su puntaje real (5 trofeos, puesto 3º).
+   - Muéstrame ambas salidas completas (`[L11]` antes y después de la política).
+   

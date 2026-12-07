@@ -149,7 +149,7 @@ public sealed partial class Combate
         Unit rival;
         string recompensaMoneda;
         int recompensaCantidad;
-        int trofeos = 0;
+        int trofeosDelRival;
 
         if (esPvp)
         {
@@ -164,13 +164,14 @@ public sealed partial class Combate
             nivelRival = nivelRivalPvp;
             recompensaMoneda = pvp.RecompensaMoneda;
             recompensaCantidad = pvp.RecompensaCantidad;
-            trofeos = pvp.Trofeos;
+            trofeosDelRival = pvp.Trofeos;
         }
         else
         {
             rival = Unit.FromStats(rivalStats!.Id, rivalStats);
             recompensaMoneda = rivalStats.RecompensaMoneda;
             recompensaCantidad = rivalStats.RecompensaCantidad;
+            trofeosDelRival = rivalStats.Trofeos;
         }
         var multRival = ReglasProgresion.MultiplicadorBono(progresion.Niveles, nivelRival);
         if (multRival != 1.0)
@@ -181,12 +182,19 @@ public sealed partial class Combate
         var (victoria, battleLog, vidaFinalPropio) = SimularDetallado(rosterPropio, rival, semilla);
         var turnos = battleLog.Count;
 
-        // Recompensa (oro/plata/trofeos) SÓLO si gana. Se entrega en el saldo autoritativo.
+        // Trofeos autoritativos: el cambio (subida o bajada con suelo en cero) lo decide el
+        // servidor a partir del resultado real de la simulación, nunca el cliente.
+        var trofeosActuales = (int?)(progreso["trofeos"]) ?? 0;
+        var trofeosCambio = ReglasProgresion.CambioDeTrofeos(trofeosActuales, victoria, trofeosDelRival);
+        var trofeosNuevos = Math.Max(0, trofeosActuales + trofeosCambio);
+        progreso["trofeos"] = trofeosNuevos;
+
+        // Recompensa (oro/trofeos) SÓLO si gana. Se entrega en el saldo autoritativo.
         var recompensaObj = new JObject
         {
             ["moneda"] = victoria ? recompensaMoneda : string.Empty,
             ["cantidad"] = victoria ? recompensaCantidad : 0,
-            ["trofeos"] = victoria && esPvp ? trofeos : 0
+            ["trofeos"] = trofeosCambio
         };
         if (victoria && !string.IsNullOrWhiteSpace(recompensaMoneda) && recompensaCantidad > 0)
             AddBalance(saldos, recompensaMoneda, recompensaCantidad);
@@ -194,8 +202,6 @@ public sealed partial class Combate
         if (victoria)
         {
             progreso["combates_ganados"] = (int?)(progreso["combates_ganados"]) + 1 ?? 1;
-            if (esPvp && trofeos > 0)
-                progreso["trofeos"] = (int?)(progreso["trofeos"]) + trofeos ?? trofeos;
         }
 
         // ---- Progresión de héroes: XP por héroe (caidosGanan controla a los caídos) ----
@@ -325,6 +331,10 @@ public sealed partial class Combate
             return Result(false, "conflicto_reintentar");
         }
 
+        // Publicar el TOTAL de trofeos ya persistido en la tabla en tiempo real. El servidor ya
+        // guardó el estado; si el ranking falla, el combate sigue siendo válido (puesto = 0).
+        var puestoEnRanking = await Ranking.PublicarTrofeosAsync(context, api, playerId, trofeosNuevos);
+
         return new
         {
             success = true,
@@ -337,7 +347,9 @@ public sealed partial class Combate
             recompensa = recompensaObj,
             saldos = saldos.DeepClone(),
             progreso = progresoServidor,
-            perfil = perfil.DeepClone()
+            perfil = perfil.DeepClone(),
+            trofeos = trofeosNuevos,
+            puestoEnRanking
         };
     }
 
@@ -907,6 +919,7 @@ public sealed partial class Combate
         [JsonProperty("velocidad")] public int Velocidad { get; set; }
         [JsonProperty("recompensa_moneda")] public string RecompensaMoneda { get; set; } = string.Empty;
         [JsonProperty("recompensa_cantidad")] public int RecompensaCantidad { get; set; }
+        [JsonProperty("trofeos")] public int Trofeos { get; set; }
     }
 
     public sealed class PvpConfig

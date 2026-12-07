@@ -160,6 +160,12 @@ namespace Cloud2026.Services
         public Newtonsoft.Json.Linq.JToken recompensa;
         public Newtonsoft.Json.Linq.JToken saldos;
         public Newtonsoft.Json.Linq.JToken progreso;
+        // `perfil` (nivel/experiencia de cuenta) también es polimórfico: se recibe como JToken.
+        public Newtonsoft.Json.Linq.JToken perfil;
+
+        // Total de trofeos persistido tras el combate y puesto (1-based) que ocupó en la tabla.
+        public int trofeos;
+        public int puestoEnRanking;
 
         // Absorbe campos extra del servidor (p. ej. `detalle` en los rechazos) para que la
         // deserialización no falle aunque el DTO no los declare explícitamente.

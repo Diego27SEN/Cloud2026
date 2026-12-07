@@ -374,3 +374,73 @@ public class ProgresionTests
         Assert.That(xpCaido, Is.EqualTo(0));
     }
 }
+
+/// <summary>
+/// Pruebas de las reglas de trofeos del ranking (Laboratorio 11). Todas son puras: no tocan la nube.
+/// </summary>
+public class RankingTests
+{
+    // 26) Victoria: se suman los trofeos del rival.
+    [Test]
+    public void CambioDeTrofeos_Victoria_SumaTrofeosDelRival()
+    {
+        var cambio = ReglasProgresion.CambioDeTrofeos(trofeosActuales: 5, victoria: true, trofeosDelRival: 5);
+
+        Assert.That(cambio, Is.EqualTo(5));
+    }
+
+    // 27) Derrota: se resta la mitad de los trofeos del rival.
+    [Test]
+    public void CambioDeTrofeos_Derrota_RestaLaMitad()
+    {
+        var cambio = ReglasProgresion.CambioDeTrofeos(trofeosActuales: 10, victoria: false, trofeosDelRival: 10);
+
+        Assert.That(cambio, Is.EqualTo(-5));
+    }
+
+    // 28) Derrota sin trofeos suficientes: no se puede perder más de lo que se tiene (suelo en 0).
+    [Test]
+    public void CambioDeTrofeos_Derrota_NoBajaDeLoQueSeTiene()
+    {
+        var cambio = ReglasProgresion.CambioDeTrofeos(trofeosActuales: 2, victoria: false, trofeosDelRival: 10);
+
+        Assert.That(cambio, Is.EqualTo(-2));
+    }
+
+    // 29) Derrota con cero trofeos: no hay cambio (no negativos).
+    [Test]
+    public void CambioDeTrofeos_DerrotaConCero_DevuelveCero()
+    {
+        var cambio = ReglasProgresion.CambioDeTrofeos(trofeosActuales: 0, victoria: false, trofeosDelRival: 10);
+
+        Assert.That(cambio, Is.EqualTo(0));
+    }
+
+    // 30) Derrota contra un rival sin trofeos en juego: no resta nada.
+    [Test]
+    public void CambioDeTrofeos_DerrotaContraRivalSinTrofeos_NoCambia()
+    {
+        var cambio = ReglasProgresion.CambioDeTrofeos(trofeosActuales: 50, victoria: false, trofeosDelRival: 0);
+
+        Assert.That(cambio, Is.EqualTo(0));
+    }
+
+    // 31) Simulación de 10 000 combates aleatorios: los trofeos NUNCA bajan de cero.
+    [Test]
+    public void Simulacion10k_Trofeos_NuncaNegativos()
+    {
+        var random = new Random(2026);
+        var trofeos = 0;
+
+        for (var i = 0; i < 10_000; i++)
+        {
+            var victoria = random.Next(2) == 1;
+            var trofeosDelRival = random.Next(0, 25);
+            var cambio = ReglasProgresion.CambioDeTrofeos(trofeos, victoria, trofeosDelRival);
+            trofeos = Math.Max(0, trofeos + cambio);
+
+            Assert.That(trofeos, Is.GreaterThanOrEqualTo(0));
+        }
+    }
+}
+

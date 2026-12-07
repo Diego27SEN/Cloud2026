@@ -1,0 +1,15 @@
+{
+  "$schema": "https://ugs-config-schemas.unity3d.com/v1/remote-config.schema.json",
+  "entries": {
+    "temporada": {
+      "nombre": "Temporada 1",
+      "tabla": "trofeos_dvsc",
+      "premios": {
+        "Oro": "Corona de oro (+20 GEMAS)",
+        "Plata": "Cofre de plata (+10 GEMAS)",
+        "Bronce": "Bolsa de bronce (+100 ORO)"
+      }
+    }
+  },
+  "types": {}
+}

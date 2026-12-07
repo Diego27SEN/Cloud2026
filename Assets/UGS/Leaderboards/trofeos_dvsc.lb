@@ -1,0 +1,27 @@
+{
+  "$schema": "https://ugs-config-schemas.unity3d.com/v1/leaderboards.schema.json",
+  "SortOrder": "desc",
+  "UpdateType": "keepLatest",
+  "Name": "Trofeos DVSC",
+  "ResetConfig": {
+    "Start": "2027-01-01T05:00:00Z",
+    "Schedule": "0 0 1 * *",
+    "Archive": true
+  },
+  "TieringConfig": {
+    "Strategy": "score",
+    "Tiers": [
+      {
+        "Id": "Oro",
+        "Cutoff": 2.0
+      },
+      {
+        "Id": "Plata",
+        "Cutoff": 9.0
+      },
+      {
+        "Id": "Bronce"
+      }
+    ]
+  }
+}
