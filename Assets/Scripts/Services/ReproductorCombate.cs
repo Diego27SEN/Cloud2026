@@ -81,7 +81,16 @@ namespace Cloud2026.Services
             return resultado;
         }
 
-        /// <summary>Reproduce el battle log del resultado por eventos (secuencia visual).</summary>
+        /// <summary>
+        /// Enfrenta al jugador contra un rival real (NPC o playerId PvP) y reproduce el combate.
+        /// Es la operación de combate de cara al jugador (Lab 09): el servidor decide todo;
+        /// el cliente solo pide y muestra el resultado.
+        /// </summary>
+        public Task<ResultadoCombate> PelearAsync(string idOperacion, string[] heroes, string rivalId) =>
+            ResolverYReproducirAsync(idOperacion, heroes, rivalId);
+
+        /// <summary>
+        /// Reproduce el battle log del resultado por eventos (secuencia visual).</summary>
         public IEnumerator ReproducirCoroutine(ResultadoCombate resultado)
         {
             if (resultado?.battleLog == null) yield break;

@@ -24,6 +24,11 @@
           "recompensa_cantidad": 0
         }
       ]
+    },
+    "pvp": {
+      "recompensa_moneda": "ORO",
+      "recompensa_cantidad": 200,
+      "trofeos": 10
     }
   },
   "types": {}

@@ -78,7 +78,7 @@ public sealed class Combate
             return Result(false, "sesion_requerida");
 
         // Config: token del jugador.
-        var (tablaHeroes, rivales) = await LeerConfigAsync(api, context);
+        var (tablaHeroes, rivales, pvp) = await LeerConfigAsync(api, context);
 
         // Validación de héroes contra la tabla de config.
         var rosterPropio = new List<Unit>();
@@ -92,10 +92,35 @@ public sealed class Combate
             rosterPropio.Add(Unit.FromStats(itemId, stats));
         }
 
+        // ¿Es un NPC de config o un jugador real (PvP)?
         var rivalStats = rivales.FirstOrDefault(r => string.Equals(r.Id, rivalId, StringComparison.Ordinal));
-        if (rivalStats == null)
-            return Result(false, "rival_inexistente");
-        var rival = Unit.FromStats(rivalStats.Id, rivalStats);
+        var esPvp = rivalStats == null;
+
+        Unit rival;
+        string recompensaMoneda;
+        int recompensaCantidad;
+        int trofeos = 0;
+
+        if (esPvp)
+        {
+            // El rival es un playerId real: lo tratamos como PvP.
+            if (string.Equals(rivalId, playerId, StringComparison.Ordinal))
+                return Result(false, "rival_propio");
+
+            var (rivalUnit, motivo) = await LeerDefensaPvpAsync(api, context, tablaHeroes, rivalId);
+            if (rivalUnit == null)
+                return Result(false, motivo);
+            rival = rivalUnit;
+            recompensaMoneda = pvp.RecompensaMoneda;
+            recompensaCantidad = pvp.RecompensaCantidad;
+            trofeos = pvp.Trofeos;
+        }
+        else
+        {
+            rival = Unit.FromStats(rivalStats!.Id, rivalStats);
+            recompensaMoneda = rivalStats.RecompensaMoneda;
+            recompensaCantidad = rivalStats.RecompensaCantidad;
+        }
 
         // Estado actual desde Protected (token de servicio).
         var protectedItems = await LeerProtectedAsync(api, context, playerId,
@@ -134,14 +159,19 @@ public sealed class Combate
         // Recompensa y progreso SÓLO si gana (y sólo aquí, en el servidor).
         var recompensaObj = new JObject
         {
-            ["moneda"] = victoria ? rivalStats.RecompensaMoneda : string.Empty,
-            ["cantidad"] = victoria ? rivalStats.RecompensaCantidad : 0
+            ["moneda"] = victoria ? recompensaMoneda : string.Empty,
+            ["cantidad"] = victoria ? recompensaCantidad : 0,
+            ["trofeos"] = victoria && esPvp ? trofeos : 0
         };
-        if (victoria && !string.IsNullOrWhiteSpace(rivalStats.RecompensaMoneda) && rivalStats.RecompensaCantidad > 0)
-            AddBalance(saldos, rivalStats.RecompensaMoneda, rivalStats.RecompensaCantidad);
+        if (victoria && !string.IsNullOrWhiteSpace(recompensaMoneda) && recompensaCantidad > 0)
+            AddBalance(saldos, recompensaMoneda, recompensaCantidad);
 
         if (victoria)
+        {
             progreso["combates_ganados"] = (int?)(progreso["combates_ganados"]) + 1 ?? 1;
+            if (esPvp && trofeos > 0)
+                progreso["trofeos"] = (int?)(progreso["trofeos"]) + trofeos ?? trofeos;
+        }
 
         var nuevoUltimo = new JObject
         {
@@ -209,7 +239,7 @@ public sealed class Combate
             return Result(false, "combate_no_encontrado", idOperacion);
 
         // Recomponer el battle log determinista con la MISMA semilla guardada y compararlo.
-        var (tablaHeroes, rivales) = await LeerConfigAsync(api, context);
+        var (tablaHeroes, rivales, _) = await LeerConfigAsync(api, context);
         var rivalId = (string?)ultimo["rivalId"] ?? string.Empty;
         var rivalStats = rivales.FirstOrDefault(r => string.Equals(r.Id, rivalId, StringComparison.Ordinal));
         var semilla = (long?)ultimo["semilla"] ?? 0;
@@ -330,17 +360,107 @@ public sealed class Combate
 
     // ------------------------------------------------------------------ lectura de config
 
-    private async Task<(List<HeroStats> heroes, List<RivalStats> rivales)> LeerConfigAsync(
+    private async Task<(List<HeroStats> heroes, List<RivalStats> rivales, PvpConfig pvp)> LeerConfigAsync(
         IGameApiClient api, IExecutionContext context)
     {
         var response = await api.RemoteConfigSettings.AssignSettingsGetAsync(
             context, context.AccessToken, context.ProjectId, context.EnvironmentId,
-            null!, new List<string> { "tabla_heroes", "rivales_npc" });
+            null!, new List<string> { "tabla_heroes", "rivales_npc", "pvp" });
 
         var settings = response.Data?.Configs?.Settings;
         var heroes = ParseHeroes(settings?["tabla_heroes"]);
         var rivales = ParseRivales(settings?["rivales_npc"]);
-        return (heroes, rivales);
+        var pvp = ParsePvp(settings?["pvp"]);
+        return (heroes, rivales, pvp);
+    }
+
+    private static PvpConfig ParsePvp(object? token)
+    {
+        var json = TokenToJson(token);
+        if (json == null) return new PvpConfig();
+        try
+        {
+            return JsonConvert.DeserializeObject<PvpConfig>(json) ?? new PvpConfig();
+        }
+        catch (JsonException)
+        {
+            return new PvpConfig();
+        }
+    }
+
+    /// <summary>
+    /// Lee la defensa pública de un rival y reconstruye su equipo usando la tabla de héroes de
+    /// config (ignora stats públicas) y validando que cada héroe declarado esté de verdad en su
+    /// inventario Protected. Devuelve (unit, motivo) — unit null si no se puede atacar.
+    /// </summary>
+    private async Task<(Unit? rival, string motivo)> LeerDefensaPvpAsync(
+        IGameApiClient api, IExecutionContext context, List<HeroStats> tablaHeroes, string rivalId)
+    {
+        var defensaResponse = await api.CloudSaveData.GetPublicItemsAsync(
+            context, context.ServiceToken, context.ProjectId, rivalId,
+            new List<string> { "defensa" });
+        var defensaItem = (defensaResponse.Data?.Results ?? new List<Item>())
+            .FirstOrDefault(x => x.Key == "defensa");
+        if (defensaItem == null)
+            return (null, "rival_sin_defensa");
+
+        var defensa = ToJObject(defensaItem.Value);
+        var equipo = (defensa?["Equipo"] as JArray)?.Select(t => (string?)t)
+            .Where(x => !string.IsNullOrWhiteSpace(x)).Select(x => x!).ToList() ?? new List<string>();
+        if (equipo.Count == 0)
+            return (null, "defensa_vacia");
+
+        // Inventario Protected real del rival (fuente de autoridad).
+        var invResponse = await api.CloudSaveData.GetProtectedItemsAsync(
+            context, context.ServiceToken, context.ProjectId, rivalId,
+            new List<string> { InventarioKey });
+        var inventarioItem = (invResponse.Data?.Results ?? new List<Item>())
+            .FirstOrDefault(x => x.Key == InventarioKey);
+        var inventario = NormalizeInventory(inventarioItem?.Value);
+        var poseidos = (inventario["heroes"] as JArray)?.Select(t => (string?)t)
+            .Where(x => x != null).Select(x => x!).ToList() ?? new List<string>();
+
+        // Construir el equipo rival a partir de sus héroes reales.
+        var disponibles = new List<string>(poseidos);
+        var roster = new List<Unit>();
+        foreach (var itemId in equipo)
+        {
+            var idx = disponibles.FindIndex(h => string.Equals(h, itemId, StringComparison.Ordinal));
+            if (idx < 0)
+                return (null, "defensa_heroe_no_poseido");
+            disponibles.RemoveAt(idx);
+
+            var statsId = StatsIdFromItem(itemId);
+            var stats = tablaHeroes.FirstOrDefault(h =>
+                string.Equals(h.Id, statsId, StringComparison.OrdinalIgnoreCase));
+            if (stats == null)
+                return (null, "defensa_heroe_desconocido");
+            roster.Add(Unit.FromStats(itemId, stats));
+        }
+
+        // El rival PvP se modela como un único combatiente con la suma de su equipo defensivo,
+        // para conservar la firma de Simular (1 rival vs N aliados).
+        var unit = AgregarEquipo(rivalId, roster);
+        return (unit, "ok");
+    }
+
+    /// <summary>
+    /// Agrega un equipo defensivo en un único combatiente: vida/ataque/defensa se suman y la
+    /// velocidad es la media redondeada. Se usa para enfrentar a un jugador PvP con la misma
+    /// firma determinista que un rival NPC (1 vs N).
+    /// </summary>
+    public static Unit AgregarEquipo(string id, IReadOnlyList<Unit> equipo)
+    {
+        if (equipo.Count == 0)
+            return new Unit { Id = id };
+        return new Unit
+        {
+            Id = id,
+            Vida = equipo.Sum(u => u.Vida),
+            Ataque = equipo.Sum(u => u.Ataque),
+            Defensa = equipo.Sum(u => u.Defensa),
+            Velocidad = (int)Math.Round(equipo.Average(u => u.Velocidad))
+        };
     }
 
     private static List<HeroStats> ParseHeroes(object? token)
@@ -547,5 +667,12 @@ public sealed class Combate
         [JsonProperty("velocidad")] public int Velocidad { get; set; }
         [JsonProperty("recompensa_moneda")] public string RecompensaMoneda { get; set; } = string.Empty;
         [JsonProperty("recompensa_cantidad")] public int RecompensaCantidad { get; set; }
+    }
+
+    public sealed class PvpConfig
+    {
+        [JsonProperty("recompensa_moneda")] public string RecompensaMoneda { get; set; } = "ORO";
+        [JsonProperty("recompensa_cantidad")] public int RecompensaCantidad { get; set; } = 200;
+        [JsonProperty("trofeos")] public int Trofeos { get; set; } = 10;
     }
 }

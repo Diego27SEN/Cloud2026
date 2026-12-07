@@ -136,4 +136,54 @@ public class CombateTests
         Assert.That(releida, Is.EqualTo(semilla));
         Assert.That(log2.ToString(), Is.EqualTo(log1.ToString()));
     }
+
+    // 9) El equipo defensivo PvP se agrega sumando vida/ataque/defensa y promediando velocidad.
+    [Test]
+    public void AgregarEquipo_SumaStatsYPromediaVelocidad()
+    {
+        var equipo = new List<Combate.Unit>
+        {
+            new() { Id = "HEROE_GUERRERO", Vida = 140, Ataque = 12, Defensa = 9, Velocidad = 8 },
+            new() { Id = "HEROE_MAGO", Vida = 80, Ataque = 21, Defensa = 3, Velocidad = 7 }
+        };
+
+        var unit = Combate.AgregarEquipo("rival", equipo);
+
+        Assert.That(unit.Id, Is.EqualTo("rival"));
+        Assert.That(unit.Vida, Is.EqualTo(220));
+        Assert.That(unit.Ataque, Is.EqualTo(33));
+        Assert.That(unit.Defensa, Is.EqualTo(12));
+        Assert.That(unit.Velocidad, Is.EqualTo(8)); // (8+7)/2 = 7.5 -> 8 (redondeo)
+    }
+
+    // 10) Un equipo vacío produce un combatiente sin stats (no divide por cero).
+    [Test]
+    public void AgregarEquipo_Vacio_NoDivideCero()
+    {
+        var unit = Combate.AgregarEquipo("vacio", new List<Combate.Unit>());
+
+        Assert.That(unit.Vida, Is.EqualTo(0));
+        Assert.That(unit.Velocidad, Is.EqualTo(0));
+    }
+
+    // 11) La franja de búsqueda de rivales es simétrica alrededor del nivel del jugador.
+    [Test]
+    public void Rivales_VentanaFranja_EsSimetrica()
+    {
+        var (min, max) = global::Tienda.Rivales.VentanaFranja(50, 2);
+
+        Assert.That(min, Is.EqualTo(48));
+        Assert.That(max, Is.EqualTo(52));
+    }
+
+    // 12) La ventana máxima es ±10 y se agota en 5 consultas (franjas 2,4,6,8,10).
+    [Test]
+    public void Rivales_VentanaMaxima_YDominioBien()
+    {
+        var (min, max) = global::Tienda.Rivales.VentanaMaxima(50);
+
+        Assert.That(min, Is.EqualTo(40));
+        Assert.That(max, Is.EqualTo(60));
+        Assert.That(global::Tienda.Rivales.ConsultasMaximas, Is.EqualTo(5));
+    }
 }
