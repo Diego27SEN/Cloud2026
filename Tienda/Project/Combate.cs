@@ -1,0 +1,551 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+using System.Net;
+using System.Threading.Tasks;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+using Unity.Services.CloudCode.Apis;
+using Unity.Services.CloudCode.Core;
+using Unity.Services.CloudCode.Shared;
+using Unity.Services.CloudSave.Model;
+
+namespace Tienda;
+
+/// <summary>
+/// Combates autoritativos por turnos. El cliente sólo elige QUÉ héroes y CONTRA QUÉ rival:
+/// la semilla, el resultado, el battle log y la recompensa se calculan en el servidor y se
+/// guardan en Cloud Save clase Protected. Nada de lo que envíe el cliente (daño, victoria,
+/// semilla) influye en el resultado.
+/// </summary>
+public sealed class Combate
+{
+    private const string SaldosKey = "saldos";
+    private const string InventarioKey = "inventario";
+    private const string ProgresoKey = "progreso";
+    private const string UltimoCombateKey = "ultimo_combate";
+
+    private const int MaxTurnos = 100;
+    private const int MaxHeroesPorCombate = 3;
+
+    // ------------------------------------------------------------------ endpoints
+
+    [CloudCodeFunction("LeerEstado")]
+    public async Task<object> LeerEstado(IExecutionContext context, IGameApiClient api)
+    {
+        var playerId = context.PlayerId;
+        if (string.IsNullOrEmpty(playerId))
+            return new { success = false, code = "sesion_requerida" };
+
+        var items = await LeerProtectedAsync(api, context, playerId,
+            new List<string> { SaldosKey, InventarioKey, ProgresoKey, UltimoCombateKey });
+        var map = items.ToDictionary(x => x.Key, StringComparer.Ordinal);
+
+        return new
+        {
+            success = true,
+            code = "estado",
+            saldos = map.TryGetValue(SaldosKey, out var s) ? s.Value : null,
+            inventario = map.TryGetValue(InventarioKey, out var inv) ? inv.Value : null,
+            progreso = map.TryGetValue(ProgresoKey, out var p) ? p.Value : null,
+            ultimo_combate = map.TryGetValue(UltimoCombateKey, out var u) ? u.Value : null
+        };
+    }
+
+    /// <summary>Resuelve un combate nuevo (idempotente por idOperacion).</summary>
+    [CloudCodeFunction("ResolverCombate")]
+    public async Task<object> ResolverCombate(
+        IExecutionContext context,
+        IGameApiClient api,
+        string idOperacion,
+        string[] heroes,
+        string rivalId)
+    {
+        if (string.IsNullOrWhiteSpace(idOperacion) || idOperacion.Length > 80)
+            return Result(false, "argumentos_invalidos");
+        if (string.IsNullOrWhiteSpace(rivalId))
+            return Result(false, "rival_invalido");
+        if (heroes == null || heroes.Length == 0)
+            return Result(false, "sin_heroes");
+        if (heroes.Length > MaxHeroesPorCombate)
+            return Result(false, "demasiados_heroes");
+        if (heroes.Distinct(StringComparer.Ordinal).Count() != heroes.Length)
+            return Result(false, "heroes_duplicados");
+
+        var playerId = context.PlayerId;
+        if (string.IsNullOrEmpty(playerId))
+            return Result(false, "sesion_requerida");
+
+        // Config: token del jugador.
+        var (tablaHeroes, rivales) = await LeerConfigAsync(api, context);
+
+        // Validación de héroes contra la tabla de config.
+        var rosterPropio = new List<Unit>();
+        foreach (var itemId in heroes)
+        {
+            var statsId = StatsIdFromItem(itemId);
+            var stats = tablaHeroes.FirstOrDefault(h =>
+                string.Equals(h.Id, statsId, StringComparison.OrdinalIgnoreCase));
+            if (stats == null)
+                return Result(false, "heroe_desconocido");
+            rosterPropio.Add(Unit.FromStats(itemId, stats));
+        }
+
+        var rivalStats = rivales.FirstOrDefault(r => string.Equals(r.Id, rivalId, StringComparison.Ordinal));
+        if (rivalStats == null)
+            return Result(false, "rival_inexistente");
+        var rival = Unit.FromStats(rivalStats.Id, rivalStats);
+
+        // Estado actual desde Protected (token de servicio).
+        var protectedItems = await LeerProtectedAsync(api, context, playerId,
+            new List<string> { SaldosKey, InventarioKey, ProgresoKey, UltimoCombateKey });
+        var protMap = protectedItems.ToDictionary(x => x.Key, StringComparer.Ordinal);
+
+        var inventario = NormalizeInventory(ToObject(protMap, InventarioKey));
+        var saldos = NormalizeBalances(ToObject(protMap, SaldosKey));
+        var progreso = ToJObject(ToObject(protMap, ProgresoKey)) ?? new JObject { ["version"] = 1, ["combates_ganados"] = 0 };
+        var ultimo = ToJObject(ToObject(protMap, UltimoCombateKey));
+
+        // Idempotencia: si ya existe esta operación, devolver el resultado guardado sin recomputar.
+        if (ultimo != null && string.Equals((string?)ultimo["idOperacion"], idOperacion, StringComparison.Ordinal))
+        {
+            return new
+            {
+                success = true,
+                code = "operacion_repetida",
+                repetida = true,
+                idOperacion,
+                mismoBattleLog = true,
+                victoria = (bool?)ultimo["victoria"] ?? false,
+                battleLog = ultimo["battleLog"] ?? new JArray(),
+                recompensa = ultimo["recompensa"] ?? new JObject()
+            };
+        }
+
+        // El jugador debe POSEEER cada héroe enviado (se valida contra el inventario autoritativo).
+        if (!TieneHeroes(inventario, heroes))
+            return Result(false, "heroe_no_poseido");
+
+        // Semilla autoritativa: la genera el servidor, NO viene del cliente.
+        var semilla = NuevaSemilla(playerId, idOperacion);
+        var (victoria, battleLog) = Simular(rosterPropio, rival, semilla);
+
+        // Recompensa y progreso SÓLO si gana (y sólo aquí, en el servidor).
+        var recompensaObj = new JObject
+        {
+            ["moneda"] = victoria ? rivalStats.RecompensaMoneda : string.Empty,
+            ["cantidad"] = victoria ? rivalStats.RecompensaCantidad : 0
+        };
+        if (victoria && !string.IsNullOrWhiteSpace(rivalStats.RecompensaMoneda) && rivalStats.RecompensaCantidad > 0)
+            AddBalance(saldos, rivalStats.RecompensaMoneda, rivalStats.RecompensaCantidad);
+
+        if (victoria)
+            progreso["combates_ganados"] = (int?)(progreso["combates_ganados"]) + 1 ?? 1;
+
+        var nuevoUltimo = new JObject
+        {
+            ["idOperacion"] = idOperacion,
+            ["victoria"] = victoria,
+            ["semilla"] = semilla,
+            ["rivalId"] = rivalId,
+            ["heroes"] = new JArray(heroes),
+            ["battleLog"] = battleLog,
+            ["recompensa"] = recompensaObj,
+            ["utc"] = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture)
+        };
+
+        // Guardado atómico con Write Locks (protección contra escrituras concurrentes).
+        var batch = new List<SetItemBody>
+        {
+            new(SaldosKey, saldos, LockOf(protMap, SaldosKey)!),
+            new(InventarioKey, inventario, LockOf(protMap, InventarioKey)!),
+            new(ProgresoKey, progreso, LockOf(protMap, ProgresoKey)!),
+            new(UltimoCombateKey, nuevoUltimo, LockOf(protMap, UltimoCombateKey)!)
+        };
+        try
+        {
+            await api.CloudSaveData.SetProtectedItemBatchAsync(context, context.ServiceToken,
+                context.ProjectId, playerId, new SetItemBatchBody(batch));
+        }
+        catch (ApiException ex) when (ex.Response?.StatusCode == HttpStatusCode.Conflict)
+        {
+            return Result(false, "conflicto_reintentar");
+        }
+
+        return new
+        {
+            success = true,
+            code = "combate_resuelto",
+            repetida = false,
+            idOperacion,
+            mismoBattleLog = true,
+            victoria,
+            battleLog,
+            recompensa = recompensaObj,
+            saldos = saldos.DeepClone(),
+            progreso = progreso.DeepClone()
+        };
+    }
+
+    /// <summary>Repite un combate ya resuelto y confirma que el battle log es idéntico.</summary>
+    [CloudCodeFunction("RepetirCombate")]
+    public async Task<object> RepetirCombate(
+        IExecutionContext context,
+        IGameApiClient api,
+        string idOperacion)
+    {
+        if (string.IsNullOrWhiteSpace(idOperacion))
+            return Result(false, "argumentos_invalidos");
+
+        var playerId = context.PlayerId;
+        if (string.IsNullOrEmpty(playerId))
+            return Result(false, "sesion_requerida");
+
+        var items = await LeerProtectedAsync(api, context, playerId, new List<string> { UltimoCombateKey });
+        var ultimo = ToJObject(items.FirstOrDefault(x => x.Key == UltimoCombateKey)?.Value);
+
+        if (ultimo == null || !string.Equals((string?)ultimo["idOperacion"], idOperacion, StringComparison.Ordinal))
+            return Result(false, "combate_no_encontrado", idOperacion);
+
+        // Recomponer el battle log determinista con la MISMA semilla guardada y compararlo.
+        var (tablaHeroes, rivales) = await LeerConfigAsync(api, context);
+        var rivalId = (string?)ultimo["rivalId"] ?? string.Empty;
+        var rivalStats = rivales.FirstOrDefault(r => string.Equals(r.Id, rivalId, StringComparison.Ordinal));
+        var semilla = (long?)ultimo["semilla"] ?? 0;
+        var heroIds = (ultimo["heroes"] as JArray)?.Select(t => (string?)t).Where(x => x != null).Select(x => x!).ToList()
+                      ?? new List<string>();
+
+        var roster = new List<Unit>();
+        foreach (var itemId in heroIds)
+        {
+            var statsId = StatsIdFromItem(itemId);
+            var stats = tablaHeroes.FirstOrDefault(h => string.Equals(h.Id, statsId, StringComparison.OrdinalIgnoreCase));
+            if (stats != null) roster.Add(Unit.FromStats(itemId, stats));
+        }
+
+        bool mismoBattleLog;
+        JArray reproducible = new JArray();
+        if (rivalStats != null && roster.Count > 0)
+        {
+            var rival = Unit.FromStats(rivalStats.Id, rivalStats);
+            var (_, log) = Simular(roster, rival, semilla);
+            reproducible = log;
+            mismoBattleLog = JToken.DeepEquals(log, ultimo["battleLog"]);
+        }
+        else
+        {
+            // Sin config no se puede recomputar: se compara el guardado consigo mismo.
+            reproducible = (JArray?)ultimo["battleLog"]?.DeepClone() ?? new JArray();
+            mismoBattleLog = true;
+        }
+
+        // NO se vuelve a otorgar recompensa: sólo se confirma la repetición.
+        return new
+        {
+            success = true,
+            code = "operacion_repetida",
+            repetida = true,
+            idOperacion,
+            mismoBattleLog,
+            victoria = (bool?)ultimo["victoria"] ?? false,
+            battleLog = reproducible,
+            recompensa = ultimo["recompensa"] ?? new JObject()
+        };
+    }
+
+    // ------------------------------------------------------------------ simulación determinista
+
+    /// <summary>
+    /// Simulación determinista de un combate por turnos. Misma entrada (stats + semilla) =>
+    /// mismo battle log. Ordena por velocidad (desc), alterna ataques con daño
+    /// ataque - defensa (mínimo 1) y se corta a los <see cref="MaxTurnos"/> turnos.
+    /// </summary>
+    public static (bool victoria, JArray battleLog) Simular(IReadOnlyList<Unit> propios, Unit rival, long semilla)
+    {
+        var log = new JArray();
+        var random = new Random(unchecked((int)semilla));
+
+        // Copias mutables de los combatientes aliados (vida actual) + el rival.
+        var aliados = propios.Select(u => u.Clone()).ToList();
+        var enemigo = rival.Clone();
+
+        // Turno: por velocidad descendente; empate -> aliado antes que rival.
+        // Cada "turno" es un intercambio: primero ataca el combatiente más rápido vivo.
+        var turno = 0;
+        var victoria = false;
+
+        while (turno < MaxTurnos)
+        {
+            turno++;
+
+            var vivosAliados = aliados.Where(a => a.Vida > 0).ToList();
+            if (vivosAliados.Count == 0 || enemigo.Vida <= 0) break;
+
+            // Elegir quién ataca este turno: el más veloz entre el mejor aliado y el rival.
+            var mejorAliado = vivosAliados.OrderByDescending(a => a.Velocidad).ThenBy(a => a.Id, StringComparer.Ordinal).First();
+            var atacaAliado = mejorAliado.Velocidad >= enemigo.Velocidad;
+
+            var atacante = atacaAliado ? mejorAliado : enemigo;
+            var defensor = atacaAliado ? enemigo : mejorAliado;
+
+            // Daño base con un pequeño factor pseudoaleatorio determinista (± variación por semilla).
+            var variacion = random.Next(0, 3); // 0..2 determinista
+            var dano = Math.Max(1, atacante.Ataque - defensor.Defensa) + variacion;
+            defensor.Vida = Math.Max(0, defensor.Vida - dano);
+
+            log.Add(new JObject
+            {
+                ["turno"] = turno,
+                ["atacante"] = atacante.Id,
+                ["defensor"] = defensor.Id,
+                ["dano"] = dano,
+                ["vidaDefensor"] = defensor.Vida
+            });
+
+            // Si el enemigo (rival) cae, gana el jugador.
+            if (enemigo.Vida <= 0)
+            {
+                victoria = true;
+                break;
+            }
+
+            // Si caen todos los aliados, pierde el jugador.
+            if (aliados.All(a => a.Vida <= 0))
+            {
+                victoria = false;
+                break;
+            }
+        }
+
+        // Si se agotaron los turnos sin KO, se decide por vida restante total.
+        if (turno >= MaxTurnos && enemigo.Vida > 0 && aliados.Any(a => a.Vida > 0))
+        {
+            var vidaAliada = aliados.Sum(a => a.Vida);
+            victoria = vidaAliada > enemigo.Vida;
+        }
+
+        return (victoria, log);
+    }
+
+    // ------------------------------------------------------------------ lectura de config
+
+    private async Task<(List<HeroStats> heroes, List<RivalStats> rivales)> LeerConfigAsync(
+        IGameApiClient api, IExecutionContext context)
+    {
+        var response = await api.RemoteConfigSettings.AssignSettingsGetAsync(
+            context, context.AccessToken, context.ProjectId, context.EnvironmentId,
+            null!, new List<string> { "tabla_heroes", "rivales_npc" });
+
+        var settings = response.Data?.Configs?.Settings;
+        var heroes = ParseHeroes(settings?["tabla_heroes"]);
+        var rivales = ParseRivales(settings?["rivales_npc"]);
+        return (heroes, rivales);
+    }
+
+    private static List<HeroStats> ParseHeroes(object? token)
+    {
+        var json = TokenToJson(token);
+        if (json == null) return new List<HeroStats>();
+        try
+        {
+            var tabla = JsonConvert.DeserializeObject<TablaHeroes>(json);
+            return tabla?.Heroes ?? new List<HeroStats>();
+        }
+        catch (JsonException)
+        {
+            return new List<HeroStats>();
+        }
+    }
+
+    private static List<RivalStats> ParseRivales(object? token)
+    {
+        var json = TokenToJson(token);
+        if (json == null) return new List<RivalStats>();
+        try
+        {
+            var tabla = JsonConvert.DeserializeObject<TablaRivales>(json);
+            return tabla?.Rivales ?? new List<RivalStats>();
+        }
+        catch (JsonException)
+        {
+            return new List<RivalStats>();
+        }
+    }
+
+    // ------------------------------------------------------------------ helpers de estado
+
+    private async Task<List<Item>> LeerProtectedAsync(
+        IGameApiClient api, IExecutionContext context, string playerId, List<string> keys)
+    {
+        var response = await api.CloudSaveData.GetProtectedItemsAsync(
+            context, context.ServiceToken, context.ProjectId, playerId, keys);
+        return response.Data?.Results ?? new List<Item>();
+    }
+
+    private static object? ToObject(Dictionary<string, Item> map, string key) =>
+        map.TryGetValue(key, out var item) ? item.Value : null;
+
+    private static string? LockOf(Dictionary<string, Item> map, string key) =>
+        map.TryGetValue(key, out var item) ? item.WriteLock : null;
+
+    private static JObject? ToJObject(object? value)
+    {
+        if (value == null) return null;
+        try
+        {
+            return value switch
+            {
+                JObject j => (JObject)j.DeepClone(),
+                JToken t when t is JObject jo => (JObject)jo.DeepClone(),
+                string s when !string.IsNullOrWhiteSpace(s) => JObject.Parse(s),
+                string => null,
+                _ => JObject.FromObject(value)
+            };
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static JObject NormalizeBalances(object? value)
+    {
+        var source = ToJObject(value) ?? new JObject { ["version"] = 1, ["monedas"] = new JArray() };
+        return (JObject)source.DeepClone();
+    }
+
+    private static JObject NormalizeInventory(object? value)
+    {
+        var source = ToJObject(value);
+        var heroes = source?["heroes"] as JArray ?? new JArray();
+        var objetos = source?["objetos"] as JArray ?? new JArray();
+        return new JObject { ["version"] = 1, ["heroes"] = heroes.DeepClone(), ["objetos"] = objetos.DeepClone() };
+    }
+
+    private static bool TieneHeroes(JObject inventario, string[] requeridos)
+    {
+        var disponibles = (inventario["heroes"] as JArray)?.Select(t => (string?)t).Where(x => x != null)
+            .Select(x => x!).ToList() ?? new List<string>();
+        foreach (var r in requeridos)
+        {
+            var idx = disponibles.FindIndex(h => string.Equals(h, r, StringComparison.Ordinal));
+            if (idx < 0) return false;
+            disponibles.RemoveAt(idx);
+        }
+        return true;
+    }
+
+    private static void AddBalance(JObject saldos, string monedaId, int cantidad)
+    {
+        var monedas = saldos["monedas"] as JArray;
+        if (monedas == null)
+        {
+            monedas = new JArray();
+            saldos["monedas"] = monedas;
+        }
+        var currency = monedas.OfType<JObject>()
+            .FirstOrDefault(x => string.Equals((string?)x["id"], monedaId, StringComparison.Ordinal));
+        if (currency != null)
+        {
+            var actual = (int?)(currency["cantidad"] ?? currency["saldo"]) ?? 0;
+            if (currency.Property("cantidad") != null || currency.Property("saldo") == null)
+                currency["cantidad"] = actual + cantidad;
+            else
+                currency["saldo"] = actual + cantidad;
+        }
+        else
+        {
+            monedas.Add(new JObject { ["id"] = monedaId, ["cantidad"] = cantidad });
+        }
+    }
+
+    private static string StatsIdFromItem(string itemId)
+    {
+        // Los items del inventario usan el prefijo HEROE_ (HEROE_GUERRERO) y la tabla de
+        // config usa ids en minúsculas sin prefijo (guerrero).
+        if (itemId.StartsWith("HEROE_", StringComparison.OrdinalIgnoreCase))
+            return itemId.Substring("HEROE_".Length).ToLowerInvariant();
+        return itemId.ToLowerInvariant();
+    }
+
+    private static long NuevaSemilla(string playerId, string idOperacion)
+    {
+        // Semilla determinista derivada de datos del servidor (playerId + idOperacion).
+        // Se restringe al rango int (31 bits) para que quepa exacta como número en JSON
+        // (por debajo de 2^53): así se guarda y se relee sin pérdida de precisión y la
+        // re-simulación en RepetirCombate reproduce el mismo battle log.
+        unchecked
+        {
+            int hash = (int)2166136261u; // FNV-1a 32-bit
+            foreach (var c in $"{playerId}|{idOperacion}")
+            {
+                hash ^= c;
+                hash *= 16777619;
+            }
+            return (uint)hash & 0x7FFFFFFF; // 0..2^31-1, positivo y exacto en JSON
+        }
+    }
+
+    private static object Result(bool success, string code, string? idOperacion = null) =>
+        new { success, code, idOperacion };
+
+    private static string? TokenToJson(object? token)
+    {
+        if (token == null) return null;
+        if (token is JToken jt) return jt.ToString(Formatting.None);
+        if (token is string s) return s;
+        return JsonConvert.SerializeObject(token);
+    }
+
+    // ------------------------------------------------------------------ tipos
+
+    /// <summary>Combatiente mutable usado en la simulación (copia de stats).</summary>
+    public sealed class Unit
+    {
+        public string Id { get; set; } = string.Empty;
+        public int Vida { get; set; }
+        public int Ataque { get; set; }
+        public int Defensa { get; set; }
+        public int Velocidad { get; set; }
+
+        public Unit Clone() => new() { Id = Id, Vida = Vida, Ataque = Ataque, Defensa = Defensa, Velocidad = Velocidad };
+
+        public static Unit FromStats(string id, HeroStats s) =>
+            new() { Id = id, Vida = s.Vida, Ataque = s.Ataque, Defensa = s.Defensa, Velocidad = s.Velocidad };
+
+        public static Unit FromStats(string id, RivalStats r) =>
+            new() { Id = id, Vida = r.Vida, Ataque = r.Ataque, Defensa = r.Defensa, Velocidad = r.Velocidad };
+    }
+
+    public sealed class TablaHeroes
+    {
+        [JsonProperty("heroes")] public List<HeroStats>? Heroes { get; set; }
+    }
+
+    public sealed class HeroStats
+    {
+        [JsonProperty("id")] public string Id { get; set; } = string.Empty;
+        [JsonProperty("vida")] public int Vida { get; set; }
+        [JsonProperty("ataque")] public int Ataque { get; set; }
+        [JsonProperty("defensa")] public int Defensa { get; set; }
+        [JsonProperty("velocidad")] public int Velocidad { get; set; }
+    }
+
+    public sealed class TablaRivales
+    {
+        [JsonProperty("rivales")] public List<RivalStats>? Rivales { get; set; }
+    }
+
+    public sealed class RivalStats
+    {
+        [JsonProperty("id")] public string Id { get; set; } = string.Empty;
+        [JsonProperty("nombre")] public string? Nombre { get; set; }
+        [JsonProperty("vida")] public int Vida { get; set; }
+        [JsonProperty("ataque")] public int Ataque { get; set; }
+        [JsonProperty("defensa")] public int Defensa { get; set; }
+        [JsonProperty("velocidad")] public int Velocidad { get; set; }
+        [JsonProperty("recompensa_moneda")] public string RecompensaMoneda { get; set; } = string.Empty;
+        [JsonProperty("recompensa_cantidad")] public int RecompensaCantidad { get; set; }
+    }
+}

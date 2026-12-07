@@ -1,0 +1,30 @@
+{
+  "$schema": "https://ugs-config-schemas.unity3d.com/v1/remote-config.schema.json",
+  "entries": {
+    "rivales_npc": {
+      "rivales": [
+        {
+          "id": "bandidos",
+          "nombre": "Bandidos",
+          "vida": 80,
+          "ataque": 7,
+          "defensa": 3,
+          "velocidad": 6,
+          "recompensa_moneda": "ORO",
+          "recompensa_cantidad": 150
+        },
+        {
+          "id": "guardia_real",
+          "nombre": "Guardia Real",
+          "vida": 400,
+          "ataque": 45,
+          "defensa": 20,
+          "velocidad": 10,
+          "recompensa_moneda": "ORO",
+          "recompensa_cantidad": 0
+        }
+      ]
+    }
+  },
+  "types": {}
+}
